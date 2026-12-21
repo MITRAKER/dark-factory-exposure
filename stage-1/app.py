@@ -16,6 +16,7 @@ import re
 import sys
 import threading
 import time
+from functools import lru_cache
 from bisect import bisect_left, bisect_right, insort
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs
@@ -34,6 +35,7 @@ class ApiError(Exception):
         self.status, self.code, self.message = status, code, message or code
 
 
+@lru_cache(maxsize=None)
 def vt(s):
     m = VER_RE.fullmatch(s)
     return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
