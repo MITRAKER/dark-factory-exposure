@@ -1,0 +1,1011 @@
+"""Exposure service, stage 1. Standard library only.
+
+Design notes (for the next developer):
+* All state lives in memory (class State) and is made durable by an append-only journal
+  (DATA_DIR/journal.log). Every request that changes anything is turned into a list of
+  deterministic "ops" plus an optional idempotency record; the record is appended and
+  fsynced BEFORE the response is sent. Start-up replays the journal with the same
+  apply function, so replay == live behaviour.
+* reset/import write a fresh journal (one snapshot line) with an atomic rename.
+* One global lock serialises every request: writes are consistent, a concurrent duplicate
+  Idempotency-Key cannot apply twice. Handlers are O(small) so 50 in flight stays < 1 s.
+"""
+import json
+import os
+import re
+import sys
+import threading
+import time
+from bisect import bisect_left, bisect_right, insort
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit, parse_qs
+
+ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
+PKG_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+VER_RE = re.compile(r"(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})")
+INT_RE = re.compile(r"[0-9]+")
+
+DATA_DIR = os.environ.get("DATA_DIR", "/data")
+JOURNAL = os.path.join(DATA_DIR, "journal.log")
+
+
+class ApiError(Exception):
+    def __init__(self, status, code, message=""):
+        self.status, self.code, self.message = status, code, message or code
+
+
+def vt(s):
+    m = VER_RE.fullmatch(s)
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
+def is_int(x):
+    return type(x) is int
+
+
+def is_day(x):
+    return type(x) is int and x >= 0
+
+
+def valid_version(x):
+    return isinstance(x, str) and VER_RE.fullmatch(x) is not None
+
+
+def bad(msg="invalid request"):
+    return ApiError(422, "validation_failed", msg)
+
+
+def check_keys(obj, required, optional=()):
+    if not isinstance(obj, dict):
+        raise bad("object expected")
+    for k in obj:
+        if k not in required and k not in optional:
+            raise bad("unknown field " + str(k)[:40])
+    for k in required:
+        if k not in obj:
+            raise bad("missing field " + k)
+
+
+def validate_config(body):
+    """Validate a reset body; returns the body (already a plain JSON structure)."""
+    check_keys(body, ["teams", "deployments", "feed_token", "scanner_token", "ops_token"])
+    tokens = []
+    for k in ("feed_token", "scanner_token", "ops_token"):
+        if not isinstance(body[k], str) or not body[k]:
+            raise bad(k)
+        tokens.append(body[k])
+    teams = body["teams"]
+    if not isinstance(teams, list):
+        raise bad("teams")
+    team_ids = set()
+    for t in teams:
+        check_keys(t, ["team_id", "token"])
+        if not isinstance(t["team_id"], str) or not ID_RE.fullmatch(t["team_id"]):
+            raise bad("team_id")
+        if not isinstance(t["token"], str) or not t["token"]:
+            raise bad("token")
+        if t["team_id"] in team_ids:
+            raise bad("duplicate team")
+        team_ids.add(t["team_id"])
+        tokens.append(t["token"])
+    if len(set(tokens)) != len(tokens):
+        raise bad("tokens must be unique")
+    deps = body["deployments"]
+    if not isinstance(deps, list):
+        raise bad("deployments")
+    dep_ids = set()
+    for d in deps:
+        check_keys(d, ["deployment_id", "team_id", "criticality", "windows"])
+        if not isinstance(d["deployment_id"], str) or not ID_RE.fullmatch(d["deployment_id"]):
+            raise bad("deployment_id")
+        if d["deployment_id"] in dep_ids:
+            raise bad("duplicate deployment")
+        dep_ids.add(d["deployment_id"])
+        if not isinstance(d["team_id"], str) or d["team_id"] not in team_ids:
+            raise bad("team_id")
+        validate_crit(d["criticality"])
+        validate_windows(d["windows"])
+    return body
+
+
+def validate_crit(c):
+    if not is_int(c) or not 1 <= c <= 5:
+        raise bad("criticality")
+
+
+def validate_windows(w):
+    if not isinstance(w, list) or not w or len(set(w)) != len(w):
+        raise bad("windows")
+    for x in w:
+        if not is_int(x) or not 0 <= x <= 6:
+            raise bad("windows")
+
+
+def fix_days(severity):
+    if severity >= 90:
+        return 7
+    if severity >= 70:
+        return 30
+    if severity >= 40:
+        return 90
+    return 180
+
+
+class State:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.feed_token = cfg["feed_token"]
+        self.scanner_token = cfg["scanner_token"]
+        self.ops_token = cfg["ops_token"]
+        self.team_tokens = {t["team_id"]: t["token"] for t in cfg["teams"]}
+        self.held = set(self.team_tokens.values()) | {self.feed_token, self.scanner_token, self.ops_token}
+        self.deployments = {
+            d["deployment_id"]: {"deployment_id": d["deployment_id"], "team_id": d["team_id"],
+                                 "criticality": d["criticality"], "windows": list(d["windows"]),
+                                 "packages": {}, "last_scan_day": None}
+            for d in cfg["deployments"]}
+        self.releases = {}      # pkg -> {version: day}
+        self.rel_sorted = {}    # pkg -> sorted [(tuple, version)]
+        self.advisories = {}    # id -> advisory dict
+        self.adv_by_pkg = {}    # pkg -> [advisory_id]
+        self.deps_by_pkg = {}   # pkg -> set(deployment_id)
+        self.exposures = {}     # (dep, adv) -> [opened_day, fix_by]
+        self.exp_keys = []      # sorted list of (dep, adv)
+        self.plans = {}         # day -> plan dict
+        self.idem = {}          # scope -> key -> [fingerprint, status, body]
+        self.highest = 0
+        self.token_index = {}
+        self.reindex_tokens()
+
+    # ---- token lookup
+    def reindex_tokens(self):
+        idx = {self.feed_token: ("feed", None), self.scanner_token: ("scanner", None),
+               self.ops_token: ("ops", None)}
+        for t, tok in self.team_tokens.items():
+            idx[tok] = ("team", t)
+        self.token_index = idx
+
+    # ---- serialisation
+    def to_json(self):
+        return {
+            "reset": self.cfg,
+            "tokens": {"feed": self.feed_token, "scanner": self.scanner_token,
+                       "ops": self.ops_token, "teams": self.team_tokens},
+            "held": sorted(self.held),
+            "deployments": self.deployments,
+            "releases": self.releases,
+            "advisories": self.advisories,
+            "exposures": [[d, a, self.exposures[(d, a)][0], self.exposures[(d, a)][1]]
+                          for (d, a) in self.exp_keys],
+            "plans": {str(k): v for k, v in self.plans.items()},
+            "idem": self.idem,
+            "highest": self.highest,
+        }
+
+    @staticmethod
+    def from_json(j):
+        cfg = validate_config(j["reset"])
+        s = State(cfg)
+        tk = j["tokens"]
+        s.feed_token, s.scanner_token, s.ops_token = tk["feed"], tk["scanner"], tk["ops"]
+        if not (isinstance(s.feed_token, str) and isinstance(s.scanner_token, str)
+                and isinstance(s.ops_token, str)):
+            raise ValueError
+        if set(tk["teams"]) != set(s.team_tokens):
+            raise ValueError
+        s.team_tokens = {k: v for k, v in tk["teams"].items()}
+        if not all(isinstance(v, str) for v in s.team_tokens.values()):
+            raise ValueError
+        s.held = set(j["held"])
+        s.reindex_tokens()
+        if set(j["deployments"]) != set(s.deployments):
+            raise ValueError
+        for did, d in j["deployments"].items():
+            base = s.deployments[did]
+            if d["team_id"] != base["team_id"]:
+                raise ValueError
+            validate_crit(d["criticality"])
+            validate_windows(d["windows"])
+            if not isinstance(d["packages"], dict):
+                raise ValueError
+            for p, v in d["packages"].items():
+                if not PKG_RE.fullmatch(p) or not valid_version(v):
+                    raise ValueError
+            if d["last_scan_day"] is not None and not is_day(d["last_scan_day"]):
+                raise ValueError
+            base["criticality"], base["windows"] = d["criticality"], list(d["windows"])
+            base["packages"] = dict(d["packages"])
+            base["last_scan_day"] = d["last_scan_day"]
+            for p in base["packages"]:
+                s.deps_by_pkg.setdefault(p, set()).add(did)
+        for p, vs in j["releases"].items():
+            if not PKG_RE.fullmatch(p) or not isinstance(vs, dict):
+                raise ValueError
+            for v, day in vs.items():
+                if not valid_version(v) or not is_day(day):
+                    raise ValueError
+                s.add_release(p, v, day)
+        for aid, a in j["advisories"].items():
+            check_keys(a, ["advisory_id", "package", "ranges", "severity", "likelihood",
+                           "published_day", "exploited_day"])
+            if a["advisory_id"] != aid:
+                raise ValueError
+            validate_adv(a, a["published_day"])
+            s.advisories[aid] = a
+            s.adv_by_pkg.setdefault(a["package"], []).append(aid)
+        for d, a, od, fb in j["exposures"]:
+            if d not in s.deployments or a not in s.advisories or not is_day(od) or not is_int(fb):
+                raise ValueError
+            s.exp_open(d, a, od, fb)
+        for k, v in j["plans"].items():
+            if not is_day(int(k)) or v.get("day") != int(k):
+                raise ValueError
+            s.plans[int(k)] = v
+        for scope, m in j["idem"].items():
+            for key, ent in m.items():
+                if not (isinstance(ent, list) and len(ent) == 3 and is_int(ent[1])):
+                    raise ValueError
+        s.idem = j["idem"]
+        if not is_day(j["highest"]):
+            raise ValueError
+        s.highest = j["highest"]
+        return s
+
+    # ---- helpers
+    def add_release(self, pkg, ver, day):
+        self.releases.setdefault(pkg, {})[ver] = day
+        insort(self.rel_sorted.setdefault(pkg, []), (vt(ver), ver))
+
+    def exp_open(self, d, a, opened, fix_by):
+        key = (d, a)
+        if key not in self.exposures:
+            insort(self.exp_keys, key)
+        self.exposures[key] = [opened, fix_by]
+
+    def exp_close(self, d, a):
+        key = (d, a)
+        if key in self.exposures:
+            del self.exposures[key]
+            i = bisect_left(self.exp_keys, key)
+            del self.exp_keys[i]
+
+    def holds(self, adv, ver):
+        v = vt(ver)
+        for r in adv["ranges"]:
+            if (r["introduced"] is None or v >= vt(r["introduced"])) and \
+               (r["fixed"] is None or v < vt(r["fixed"])):
+                return True
+        return False
+
+    # ---- ops (deterministic; used live and for replay)
+    def apply(self, op):
+        kind = op[0]
+        if kind == "day":
+            if op[1] > self.highest:
+                self.highest = op[1]
+        elif kind == "release":
+            self.add_release(op[1], op[2], op[3])
+        elif kind == "advisory":
+            a = op[1]
+            self.advisories[a["advisory_id"]] = a
+            self.adv_by_pkg.setdefault(a["package"], []).append(a["advisory_id"])
+            for did in self.deps_by_pkg.get(a["package"], ()):
+                ver = self.deployments[did]["packages"][a["package"]]
+                if self.holds(a, ver):
+                    self.exp_open(did, a["advisory_id"], a["published_day"],
+                                  a["published_day"] + fix_days(a["severity"]))
+        elif kind == "exploited":
+            self.advisories[op[1]]["exploited_day"] = op[2]
+        elif kind == "scan":
+            did, pkgs, day = op[1], op[2], op[3]
+            dep = self.deployments[did]
+            old = dep["packages"]
+            for p in old:
+                if p not in pkgs:
+                    self.deps_by_pkg[p].discard(did)
+            for p in pkgs:
+                self.deps_by_pkg.setdefault(p, set()).add(did)
+            dep["packages"] = dict(pkgs)
+            dep["last_scan_day"] = day
+            for p in set(old) | set(pkgs):
+                for aid in self.adv_by_pkg.get(p, ()):
+                    adv = self.advisories[aid]
+                    was = (did, aid) in self.exposures
+                    now = p in pkgs and self.holds(adv, pkgs[p])
+                    if was and not now:
+                        self.exp_close(did, aid)
+                    elif now and not was:
+                        self.exp_open(did, aid, day, day + fix_days(adv["severity"]))
+        elif kind == "change":
+            dep = self.deployments[op[1]]
+            if op[2] is not None:
+                dep["criticality"] = op[2]
+            if op[3] is not None:
+                dep["windows"] = list(op[3])
+        elif kind == "token":
+            role, ident, tok = op[1], op[2], op[3]
+            if role == "feed":
+                self.feed_token = tok
+            elif role == "scanner":
+                self.scanner_token = tok
+            else:
+                self.team_tokens[ident] = tok
+            self.held.add(tok)
+            self.reindex_tokens()
+        elif kind == "plan":
+            self.plans[op[1]["day"]] = op[1]
+        else:
+            raise ValueError("bad op " + str(kind))
+
+    # ---- views
+    def dep_view(self, did):
+        d = self.deployments[did]
+        return {"deployment_id": did, "team_id": d["team_id"], "criticality": d["criticality"],
+                "windows": list(d["windows"]),
+                "packages": [{"package": p, "version": d["packages"][p]} for p in sorted(d["packages"])],
+                "last_scan_day": d["last_scan_day"]}
+
+    def exp_view(self, key):
+        did, aid = key
+        opened, fix_by = self.exposures[key]
+        adv = self.advisories[aid]
+        return {"deployment_id": did, "advisory_id": aid, "package": adv["package"],
+                "version": self.deployments[did]["packages"][adv["package"]],
+                "opened_day": opened, "fix_by": fix_by,
+                "exploited": adv["exploited_day"] is not None,
+                "overdue": self.highest > fix_by}
+
+    def weight(self, key, day):
+        did, aid = key
+        adv = self.advisories[aid]
+        fix_by = self.exposures[key][1]
+        w = self.deployments[did]["criticality"] * adv["severity"]
+        if adv["exploited_day"] is not None and adv["exploited_day"] <= day:
+            w *= 10
+        if day > fix_by:
+            w *= 5
+        return w
+
+
+def validate_adv(body, day):
+    """Shared advisory field validation (body for POST has advisory_id.. + day)."""
+    if not isinstance(body["advisory_id"], str) or not ID_RE.fullmatch(body["advisory_id"]):
+        raise bad("advisory_id")
+    if not isinstance(body["package"], str) or not PKG_RE.fullmatch(body["package"]):
+        raise bad("package")
+    r = body["ranges"]
+    if not isinstance(r, list) or not 1 <= len(r) <= 10:
+        raise bad("ranges")
+    for x in r:
+        check_keys(x, ["introduced", "fixed"])
+        for k in ("introduced", "fixed"):
+            if x[k] is not None and not valid_version(x[k]):
+                raise bad("range " + k)
+        if x["introduced"] is not None and x["fixed"] is not None and \
+                not vt(x["introduced"]) < vt(x["fixed"]):
+            raise bad("introduced must be older than fixed")
+    if not is_int(body["severity"]) or not 0 <= body["severity"] <= 100:
+        raise bad("severity")
+    if not is_int(body["likelihood"]) or not 0 <= body["likelihood"] <= 1000:
+        raise bad("likelihood")
+
+
+# ---------------------------------------------------------------- journal
+
+class Journal:
+    def __init__(self):
+        self.f = None
+
+    def open_append(self):
+        os.makedirs(DATA_DIR, exist_ok=True)
+        self.f = open(JOURNAL, "ab", buffering=0)
+
+    def append(self, rec):
+        line = json.dumps(rec, separators=(",", ":")).encode() + b"\n"
+        self.f.write(line)
+        os.fsync(self.f.fileno())
+
+    def rewrite(self, rec):
+        """Atomically replace the journal by a single snapshot line."""
+        os.makedirs(DATA_DIR, exist_ok=True)
+        tmp = JOURNAL + ".tmp"
+        with open(tmp, "wb") as t:
+            t.write(json.dumps(rec, separators=(",", ":")).encode() + b"\n")
+            t.flush()
+            os.fsync(t.fileno())
+        if self.f:
+            self.f.close()
+        os.replace(tmp, JOURNAL)
+        fd = os.open(DATA_DIR, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        self.f = open(JOURNAL, "ab", buffering=0)
+
+
+LOCK = threading.RLock()
+STATE = None
+J = Journal()
+
+
+def empty_config():
+    return {"teams": [], "deployments": [], "feed_token": "feed-token-unset",
+            "scanner_token": "scanner-token-unset", "ops_token": "ops-token-unset"}
+
+
+def replay():
+    global STATE
+    STATE = None
+    if os.path.exists(JOURNAL):
+        with open(JOURNAL, "rb") as f:
+            data = f.read()
+        pos = 0
+        good = 0
+        while True:
+            nl = data.find(b"\n", pos)
+            if nl < 0:
+                break  # a torn tail was never acknowledged: drop it
+            line = data[pos:nl]
+            pos = nl + 1
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                break
+            if "snapshot" in rec:
+                STATE = State.from_json(rec["snapshot"])
+            else:
+                for op in rec["ops"]:
+                    STATE.apply(op)
+                if rec.get("idem"):
+                    scope, key, ent = rec["idem"]
+                    STATE.idem.setdefault(scope, {})[key] = ent
+            good = pos
+        if good != len(data):
+            with open(JOURNAL, "r+b") as f:
+                f.truncate(good)
+                os.fsync(f.fileno())
+    if STATE is None:
+        STATE = State(empty_config())
+        J.rewrite({"snapshot": STATE.to_json()})
+    else:
+        J.open_append()
+
+
+def commit(ops, idem):
+    """Apply ops, journal them durably, return. Called with LOCK held."""
+    rec = {"ops": ops}
+    if idem:
+        rec["idem"] = idem
+    J.append(rec)
+    for op in ops:
+        STATE.apply(op)
+    if idem:
+        STATE.idem.setdefault(idem[0], {})[idem[1]] = idem[2]
+
+
+# ---------------------------------------------------------------- routing
+
+class Ctx:
+    pass
+
+
+def route(method, path):
+    """Return (name, allowed_roles, params) or None."""
+    p = path.split("/")
+    if p[0] != "" or len(p) < 2:
+        return None
+    seg = p[1:]
+    n = len(seg)
+    if n == 1:
+        if seg[0] == "releases" and method == "POST":
+            return ("release", {"feed"}, {})
+        if seg[0] == "advisories" and method == "POST":
+            return ("advisory", {"feed"}, {})
+        if seg[0] == "tokens" and method == "POST":
+            return ("token", {"ops"}, {})
+        if seg[0] == "plans" and method == "POST":
+            return ("plan", {"ops"}, {})
+        if seg[0] == "summary" and method == "GET":
+            return ("summary", {"ops"}, {})
+        if seg[0] == "exposures" and method == "GET":
+            return ("exposures", {"team", "ops"}, {})
+    elif n == 2:
+        if seg[0] == "advisories" and method == "GET":
+            return ("get_adv", {"ops"}, {"advisory_id": seg[1]})
+        if seg[0] == "deployments" and method == "GET":
+            return ("get_dep", {"team", "ops"}, {"deployment_id": seg[1]})
+    elif n == 3:
+        if seg[0] == "advisories" and seg[2] == "exploited" and method == "POST":
+            return ("exploited", {"feed"}, {"advisory_id": seg[1]})
+        if seg[0] == "deployments" and seg[2] == "scans" and method == "POST":
+            return ("scan", {"scanner"}, {"deployment_id": seg[1]})
+        if seg[0] == "deployments" and seg[2] == "changes" and method == "POST":
+            return ("change", {"ops"}, {"deployment_id": seg[1]})
+    return None
+
+
+def err_body(code, message):
+    return {"error": {"code": code, "message": message}}
+
+
+def handle(method, rawpath, headers, raw):
+    url = urlsplit(rawpath)
+    path = url.path
+    if path == "/health" and method == "GET":
+        return 200, {"status": "ok"}
+    if path.startswith("/_test/"):
+        return handle_test(method, path, raw)
+    r = route(method, path)
+    if r is None:
+        return 404, err_body("not_found", "no such route")
+    name, roles, params = r
+    # 1. token
+    auth = headers.get("Authorization", "")
+    if not auth.startswith("Bearer "):
+        raise ApiError(401, "unauthenticated", "missing or unknown token")
+    caller = STATE.token_index.get(auth[7:])
+    if caller is None:
+        raise ApiError(401, "unauthenticated", "missing or unknown token")
+    role, ident = caller
+    # 2. role
+    if role not in roles:
+        raise ApiError(403, "forbidden", "not allowed")
+    # 3. path ids
+    if "deployment_id" in params:
+        did = params["deployment_id"]
+        dep = STATE.deployments.get(did)
+        if dep is None or (role == "team" and dep["team_id"] != ident):
+            raise ApiError(404, "not_found", "unknown deployment")
+    if "advisory_id" in params and params["advisory_id"] not in STATE.advisories:
+        raise ApiError(404, "not_found", "unknown advisory")
+    if method == "GET":
+        return READERS[name](STATE, role, ident, params, parse_qs(url.query, keep_blank_values=True))
+    # 4. body
+    try:
+        body = json.loads(raw.decode("utf-8")) if raw else None
+    except (ValueError, UnicodeDecodeError):
+        raise bad("malformed JSON")
+    if not isinstance(body, dict):
+        raise bad("JSON object expected")
+    parse, run = WRITERS[name]
+    parsed = parse(body)
+    day = body["day"]
+    key = headers.get("Idempotency-Key")
+    if key is None or not 1 <= len(key) <= 200 or not key.isprintable():
+        raise bad("Idempotency-Key header required (1..200 characters)")
+    # 5. repeated key
+    scope = "team:" + ident if role == "team" else role
+    fp = json.dumps([path, body], sort_keys=True, separators=(",", ":"))
+    prev = STATE.idem.get(scope, {}).get(key)
+    if prev is not None:
+        if prev[0] == fp:
+            return prev[1], prev[2]
+        raise ApiError(409, "idempotency_key_reuse", "key used with a different request")
+    # 6+7. stale_time, then state; any outcome from here on is recorded for replays
+    try:
+        if day < STATE.highest:
+            raise ApiError(409, "stale_time", "day is older than the highest accepted day")
+        status, resp, ops = run(STATE, parsed, params, day)
+    except ApiError as e:
+        if e.status in (404, 409):
+            status, resp, ops = e.status, err_body(e.code, e.message), []
+        else:
+            raise
+    if status in (200, 201):
+        ops = ops + [("day", day)]
+    commit([list(o) for o in ops], [scope, key, [fp, status, resp]])
+    return status, resp
+
+
+# ---- writers: parse(body) validates, run(state, parsed, params, day) -> (status, resp, ops)
+
+def need_day(body):
+    if not is_day(body["day"]):
+        raise bad("day")
+
+
+def p_release(body):
+    check_keys(body, ["package", "version", "day"])
+    need_day(body)
+    if not isinstance(body["package"], str) or not PKG_RE.fullmatch(body["package"]):
+        raise bad("package")
+    if not valid_version(body["version"]):
+        raise bad("version")
+    return body
+
+
+def r_release(st, b, params, day):
+    if b["version"] in st.releases.get(b["package"], {}):
+        raise ApiError(409, "already_released", "already released")
+    return 201, {"release": {"package": b["package"], "version": b["version"], "day": day}}, \
+        [("release", b["package"], b["version"], day)]
+
+
+def p_advisory(body):
+    check_keys(body, ["advisory_id", "package", "ranges", "severity", "likelihood", "day"])
+    need_day(body)
+    validate_adv(body, body["day"])
+    return body
+
+
+def r_advisory(st, b, params, day):
+    if b["advisory_id"] in st.advisories:
+        raise ApiError(409, "already_exists", "advisory exists")
+    adv = {"advisory_id": b["advisory_id"], "package": b["package"],
+           "ranges": [{"introduced": r["introduced"], "fixed": r["fixed"]} for r in b["ranges"]],
+           "severity": b["severity"], "likelihood": b["likelihood"],
+           "published_day": day, "exploited_day": None}
+    return 201, {"advisory": json.loads(json.dumps(adv))}, [("advisory", adv)]
+
+
+def p_exploited(body):
+    check_keys(body, ["day"])
+    need_day(body)
+    return body
+
+
+def r_exploited(st, b, params, day):
+    aid = params["advisory_id"]
+    if st.advisories[aid]["exploited_day"] is not None:
+        raise ApiError(409, "already_exploited", "already exploited")
+    adv = dict(st.advisories[aid])
+    adv["exploited_day"] = day
+    return 200, {"advisory": adv}, [("exploited", aid, day)]
+
+
+def p_scan(body):
+    check_keys(body, ["day", "packages"])
+    need_day(body)
+    pk = body["packages"]
+    if not isinstance(pk, list):
+        raise bad("packages")
+    seen = {}
+    for x in pk:
+        check_keys(x, ["package", "version"])
+        if not isinstance(x["package"], str) or not PKG_RE.fullmatch(x["package"]):
+            raise bad("package")
+        if not valid_version(x["version"]):
+            raise bad("version")
+        if x["package"] in seen:
+            raise bad("duplicate package")
+        seen[x["package"]] = x["version"]
+    return seen
+
+
+def r_scan(st, pkgs, params, day):
+    for p, v in pkgs.items():
+        if v not in st.releases.get(p, {}):
+            raise ApiError(409, "unknown_release", "package version not released")
+    did = params["deployment_id"]
+    ops = [("scan", did, pkgs, day)]
+    # response is built from the post-scan view, computed without mutating state
+    d = st.deployments[did]
+    view = {"deployment_id": did, "team_id": d["team_id"], "criticality": d["criticality"],
+            "windows": list(d["windows"]),
+            "packages": [{"package": p, "version": pkgs[p]} for p in sorted(pkgs)],
+            "last_scan_day": day}
+    return 200, {"deployment": view}, ops
+
+
+def p_change(body):
+    check_keys(body, ["day"], ["criticality", "windows"])
+    need_day(body)
+    if "criticality" not in body and "windows" not in body:
+        raise bad("criticality or windows required")
+    if "criticality" in body:
+        validate_crit(body["criticality"])
+    if "windows" in body:
+        validate_windows(body["windows"])
+    return body
+
+
+def r_change(st, b, params, day):
+    did = params["deployment_id"]
+    d = st.deployments[did]
+    crit = b.get("criticality")
+    win = b.get("windows")
+    view = st.dep_view(did)
+    if crit is not None:
+        view["criticality"] = crit
+    if win is not None:
+        view["windows"] = list(win)
+    return 200, {"deployment": view}, [("change", did, crit, win)]
+
+
+def p_token(body):
+    check_keys(body, ["token", "day"], ["team_id", "role", "feed", "scanner"])
+    need_day(body)
+    if not isinstance(body["token"], str) or not body["token"]:
+        raise bad("token")
+    sel = [k for k in ("team_id", "role", "feed", "scanner") if k in body]
+    target = None
+    if "team_id" in body:
+        if not isinstance(body["team_id"], str) or not ID_RE.fullmatch(body["team_id"]):
+            raise bad("team_id")
+        target = ("team", body["team_id"])
+    if "feed" in body or "scanner" in body:
+        k = "feed" if "feed" in body else "scanner"
+        if body[k] is not True or ("feed" in body and "scanner" in body):
+            raise bad(k)
+        if "team_id" in body:
+            raise bad("exactly one caller")
+        target = (k, None)
+        sel = [k]
+    if "role" in body:
+        r = body["role"]
+        if r not in ("feed", "scanner", "team"):
+            raise bad("role")
+        if r == "team":
+            if "team_id" not in body:
+                raise bad("team_id required for role team")
+            # role + team_id naming the same team is still one caller
+            sel = ["team_id"]
+        else:
+            if "team_id" in body or "feed" in body or "scanner" in body:
+                raise bad("exactly one caller")
+            target = (r, None)
+            sel = ["role"]
+    if len(sel) != 1 or target is None:
+        raise bad("name exactly one caller")
+    return {"target": target, "token": body["token"]}
+
+
+def r_token(st, parsed, params, day):
+    role, ident = parsed["target"]
+    if role == "team" and ident not in st.team_tokens:
+        raise ApiError(404, "not_found", "unknown team")
+    if parsed["token"] in st.held:
+        raise ApiError(409, "token_taken", "token is or was held")
+    return 200, {"token": {"team_id": ident, "day": day}}, [("token", role, ident, parsed["token"])]
+
+
+def p_plan(body):
+    check_keys(body, ["day", "slots"])
+    need_day(body)
+    if not is_int(body["slots"]) or not 0 <= body["slots"] <= 1000:
+        raise bad("slots")
+    return body
+
+
+def r_plan(st, b, params, day):
+    if day in st.plans:
+        raise ApiError(409, "already_planned", "a plan exists for this day")
+    plan = {"day": day, "slots": b["slots"], "upgrades": make_plan(st, day, b["slots"])}
+    return 201, {"plan": plan}, [("plan", plan)]
+
+
+def make_plan(st, day, slots):
+    """Choose upgrades. Rules 3 and 4 of the spec hold by construction:
+    candidates are pairs (deployment, package) with a window today, an open exposure and a
+    released newer version closing it; one upgrade per pair; take pairs until `slots` used."""
+    if slots == 0:
+        return []
+    dow = day % 7
+    # per pair: exposures on it that today's candidate upgrades might close
+    pairs = {}
+    for key in st.exp_keys:
+        did, aid = key
+        dep = st.deployments[did]
+        if dow not in dep["windows"]:
+            continue
+        adv = st.advisories[aid]
+        pairs.setdefault((did, adv["package"]), []).append(key)
+    scored = []
+    for (did, pkg), keys in pairs.items():
+        dep = st.deployments[did]
+        cur = vt(dep["packages"][pkg])
+        newer = [v for (t, v) in st.rel_sorted.get(pkg, []) if t > cur]
+        if not newer:
+            continue
+        best = None
+        for ver in newer:
+            closed = 0
+            for key in keys:
+                adv = st.advisories[key[1]]
+                if not st.holds(adv, ver):
+                    closed += st.weight(key, day)
+            if closed <= 0 and not any(not st.holds(st.advisories[k[1]], ver) for k in keys):
+                continue
+            # penalty: advisories on this package whose ranges would newly contain ver
+            hit = 0
+            for aid in st.adv_by_pkg.get(pkg, ()):
+                if (did, aid) in st.exposures:
+                    continue
+                adv = st.advisories[aid]
+                if st.holds(adv, ver):
+                    w = dep["criticality"] * adv["severity"]
+                    if adv["exploited_day"] is not None and adv["exploited_day"] <= day:
+                        w *= 10
+                    hit += w
+            net = closed - hit
+            cand = (-net, vt(ver), ver)
+            if best is None or cand < best[0]:
+                best = (cand, ver, closed)
+        if best is None:
+            continue
+        scored.append((best[0][0], did, pkg, best[1]))
+    scored.sort(key=lambda s: (s[0], s[1], s[2]))
+    return [{"deployment_id": d, "package": p, "version": v} for (_, d, p, v) in scored[:slots]]
+
+
+WRITERS = {
+    "release": (p_release, r_release), "advisory": (p_advisory, r_advisory),
+    "exploited": (p_exploited, r_exploited), "scan": (p_scan, r_scan),
+    "change": (p_change, r_change), "token": (p_token, r_token), "plan": (p_plan, r_plan),
+}
+
+
+# ---- readers
+
+def g_adv(st, role, ident, params, q):
+    return 200, {"advisory": st.advisories[params["advisory_id"]]}
+
+
+def g_dep(st, role, ident, params, q):
+    return 200, {"deployment": st.dep_view(params["deployment_id"])}
+
+
+def g_summary(st, role, ident, params, q):
+    day = st.highest
+    n = over = expl = risk = 0
+    for key in st.exp_keys:
+        n += 1
+        if day > st.exposures[key][1]:
+            over += 1
+        if st.advisories[key[1]]["exploited_day"] is not None:
+            expl += 1
+        risk += st.weight(key, day)
+    return 200, {"day": day, "open_exposures": n, "overdue": over, "exploited_open": expl, "risk": risk}
+
+
+def g_exposures(st, role, ident, params, q):
+    for k in q:
+        if k not in ("deployment_id", "limit", "after"):
+            pass  # unknown query parameters are ignored
+    def one(name):
+        v = q.get(name)
+        if v is None:
+            return None
+        if len(v) != 1:
+            raise bad(name)
+        return v[0]
+    dep_id = one("deployment_id")
+    if dep_id is not None:
+        dep = st.deployments.get(dep_id)
+        if dep is None or (role == "team" and dep["team_id"] != ident):
+            raise ApiError(404, "not_found", "unknown deployment")
+    lim = one("limit")
+    limit = 100
+    if lim is not None:
+        if not INT_RE.fullmatch(lim) or not 1 <= int(lim) <= 500:
+            raise bad("limit")
+        limit = int(lim)
+    after = one("after")
+    start = 0
+    if after is not None:
+        parts = after.split("/")
+        if len(parts) != 2 or not all(ID_RE.fullmatch(x) for x in parts):
+            raise bad("after")
+        start = bisect_right(st.exp_keys, (parts[0], parts[1]))
+    if dep_id is not None:
+        start = max(start, bisect_left(st.exp_keys, (dep_id, "")))
+    out = []
+    more = False
+    keys = st.exp_keys
+    i = start
+    while i < len(keys):
+        did = keys[i][0]
+        if dep_id is not None and did != dep_id:
+            break
+        if role == "team" and st.deployments[did]["team_id"] != ident:
+            i += 1
+            continue
+        if len(out) == limit:
+            more = True
+            break
+        out.append(st.exp_view(keys[i]))
+        i += 1
+    return 200, {"exposures": out, "has_more": more}
+
+
+READERS = {"get_adv": g_adv, "get_dep": g_dep, "summary": g_summary, "exposures": g_exposures}
+
+
+# ---- /_test
+
+def handle_test(method, path, raw):
+    global STATE
+    if path == "/_test/reset" and method == "POST":
+        try:
+            body = json.loads(raw.decode("utf-8")) if raw else None
+        except (ValueError, UnicodeDecodeError):
+            raise bad("malformed JSON")
+        validate_config(body)
+        new = State(body)
+        J.rewrite({"snapshot": new.to_json()})
+        STATE = new
+        return 204, None
+    if path == "/_test/export" and method == "GET":
+        return 200, {"format": "exposure-state", "version": 1, "state": STATE.to_json()}
+    if path == "/_test/import" and method == "POST":
+        try:
+            doc = json.loads(raw.decode("utf-8")) if raw else None
+            if not isinstance(doc, dict) or doc.get("format") != "exposure-state" \
+                    or doc.get("version") != 1 or set(doc) != {"format", "version", "state"}:
+                raise ValueError
+            new = State.from_json(doc["state"])
+        except ApiError:
+            raise bad("not an exported document")
+        except Exception:
+            raise bad("not an exported document")
+        J.rewrite({"snapshot": new.to_json()})
+        STATE = new
+        return 204, None
+    return 404, err_body("not_found", "no such route")
+
+
+# ---------------------------------------------------------------- HTTP
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "exposure"
+
+    def log_message(self, *a):
+        pass
+
+    def _serve(self, method):
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = 0
+        raw = self.rfile.read(n) if n > 0 else b""
+        try:
+            with LOCK:
+                status, body = handle(method, self.path, self.headers, raw)
+        except ApiError as e:
+            status, body = e.status, err_body(e.code, e.message)
+        except Exception as e:  # never leak a crash as a hung connection
+            sys.stderr.write("internal error: %r\n" % (e,))
+            status, body = 500, err_body("internal_error", "internal error")
+        data = b"" if body is None else json.dumps(body, separators=(",", ":")).encode()
+        self.send_response(status)
+        if body is not None:
+            self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        if data:
+            self.wfile.write(data)
+
+    def do_GET(self):
+        self._serve("GET")
+
+    def do_POST(self):
+        self._serve("POST")
+
+    def do_PUT(self):
+        self._serve("PUT")
+
+    def do_DELETE(self):
+        self._serve("DELETE")
+
+    def do_PATCH(self):
+        self._serve("PATCH")
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 256
+    allow_reuse_address = True
+
+
+def main():
+    with LOCK:
+        replay()
+    port = int(os.environ.get("PORT", "8080"))
+    srv = Server(("0.0.0.0", port), Handler)
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
