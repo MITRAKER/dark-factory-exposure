@@ -1,15 +1,17 @@
 # The factory
 
-A band of three Claude Code seats in one Band room. A human sends one job message. From
-that message on, the seats work alone.
+A band of three Claude Code seats in a Band room. A human sends one job message per stage.
+From that message on, the seats work alone.
 
 This file is enough to stand the factory up on another problem. The three files in
 `mandates/` are the seats' standing instructions, used unchanged.
 
-Short version of this run: the band built stage 1 in four minutes, the supplied checks
-passed, the band's own Reviewer rejected the build with five findings, and then the run
-ended on a plan limit before the fix. Everything below is measured from the room log, the
-commit history and the session logs.
+Short version: on 21 December the band built stage 1 in four minutes, the supplied checks
+passed, the band's own Reviewer rejected the build with five findings, and the run ended
+on a plan limit before the fix. On 22 December the band built stage 2 in a second room.
+There the supplied checks passed after five minutes, the Reviewer rejected two things, the
+Implementer fixed both, and the stage was final 15 minutes after the job.
+Everything below is measured from the room logs, the commit history and the session logs.
 
 ## Seats
 
@@ -61,7 +63,7 @@ Ubuntu 24.04 inside WSL2, with Docker Engine in the same Ubuntu.
    ```
 
 4. Check that no seat has a session left from an older room:
-   `band sessions --session <seat>` must list only the parked session. This run skipped
+   `band sessions --session <seat>` must list only the parked session. The stage 1 run skipped
    that check and paid for it (see "What failed").
 5. Create a room that holds only the human and the Coordinator. The Coordinator adds the
    other seats itself, because its mandate tells it to do so before its first handoff.
@@ -120,7 +122,7 @@ wrote nothing under `stage-1/` or `verification/`.
   nothing that looks like a credential, earlier stages unchanged.
 - A fix for one defect is not evidence for the rest: the whole verification runs again.
 
-### What it caught in this run
+### What it caught in the stage 1 run
 
 The supplied checks passed on the first committed revision. A check run at 11:00 reported
 `claimed stage: 1`, and a clean-container run at 11:03 did too. The Reviewer still
@@ -148,7 +150,58 @@ there.
 
 The Reviewer's committed probes and results are in `verification/stage-1/`.
 
-## What this run cost
+## The stage 2 run
+
+Stage 2 was built on 22 December 2026, the day after stage 1, as a second dark-factory
+run: one job message, then no human input until the Coordinator's final report.
+
+- **A room of its own.** The stage 1 room had been idle for a day, and its sessions still
+  held the stage 1 conversation. Stage 2 ran in a new room with the same three seats and
+  the same mandates, so every seat started with an empty conversation. `room-1.json` is
+  the stage 1 room and `room-2.json` is the stage 2 room.
+- **The job message** named the stage 2 specification, told the band to copy `stage-1/`
+  forward to `stage-2/` and to leave `stage-1/` alone, and set a hard stop at 11:38,
+  because submissions closed at 12:00. It is the only human message in that room.
+- **What the seats could see.** The result repository as it was submitted after stage 1.
+  That includes `README.md` and `FACTORY.md` in its root, which list the five stage 1
+  findings. The job message did not point at them.
+- **Sessions.** Before the job I stopped the idle sessions that the older rooms had left. The
+  daemon started them again at once, and they stayed idle. Each new room got one new
+  session per seat, so three sessions did the work in a room.
+
+All times are New York time on 22 December 2026:
+
+| Time | Event |
+|---|---|
+| 11:03:20 | Job message sent to the Coordinator |
+| 11:04:08 to 11:04:26 | Handoff in two parts to both other seats: the whole specification and 10 numbered requirements |
+| 11:04 | First commit: `stage-2/` as a copy of stage 1 (`c45620a`) |
+| 11:06 to 11:08 | Three commits: version orders per ecosystem, the stage 2 features with the dashboard, run instructions |
+| 11:08 | The Implementer's first check run reports `claimed stage: 2` |
+| 11:09 | Commit that makes planning faster (`c20d610`) |
+| 11:10 | The Reviewer posts early findings from its own probes, and the Implementer commits the fix (`074d633`) |
+| 11:12 | The Reviewer's own check run on `074d633` reports `claimed stage: 2` |
+| 11:18 | The Reviewer commits its probes and results (`9ba1b71`) and sends its verdict, which the Coordinator accepts |
+| 11:18:29 | The Coordinator's final report: stage 2 is final at `074d633` |
+
+**Result.** Stage 2 was final 15 minutes after the job message, 20 minutes before the
+hard stop. The Coordinator's final report records what the verdict rests on: the Reviewer's
+own run of the supplied checks, and 778 probe checks of its own with no failure. The probes
+cover the four ecosystems and their version orders, yanks, freezes, idempotency and
+concurrency, a build that follows `RUN.md` with a kill and a restart, the import of a real
+stage 1 export, the dashboard in headless Chromium, and a randomized checker for the plan
+rules. Review changed the product twice before acceptance: the order of pre-release
+versions in one ecosystem was wrong and was fixed, and a tracked `__pycache__` folder was
+removed. The report lists no open defects, and names the choices the specification leaves
+open. The Reviewer's material is in `verification/stage-2/`.
+
+What I did not check: whether each of the five stage 1 findings still applies to
+`stage-2/`, which started as a copy of `stage-1/`.
+
+## What the runs cost
+
+The first table is the stage 1 run, measured after that run. `usage.json` now holds the
+totals of all runs.
 
 Measured by `python -m harness usage` over the run's Claude Code session logs. The same
 numbers are in `usage.json`.
@@ -186,7 +239,13 @@ bill per token. The plan's 5-hour allowance stood at 45% used one minute before 
 and was exhausted 22 minutes after it. The Claude Code session I used to operate the run
 drew on the same allowance.
 
-For scale: a practice run earlier the same morning, in another room with its own
+The stage 2 run on 22 December: 3 sessions, 134,276 output tokens, 477,706 cache-write tokens and
+17,021,088 cache-read tokens. These are the totals in `usage.json` minus the stage 1 numbers
+above. The plan's 5-hour allowance stood at 20% used before the stage 2 job and at 36% used
+at the time of this write-up. The Claude Code session I used to operate the runs drew on the
+same allowance.
+
+For scale: a practice run on the morning of 21 December, in another room with its own
 repository, used 3.87 million tokens in about six minutes. `band usage` puts that at
 about $2.54 at list prices.
 
@@ -195,10 +254,12 @@ about $2.54 at list prices.
 **The run stopped on a plan limit, with stage 1 rejected and open.** At 11:17 every seat
 turn failed with `You've hit your 5-hour limit`. Nothing restarts a seat after that. The
 rules allow no message between dispatches, so I did not nudge the room after the limit
-reset. This entry is what the band had committed when the limit hit: a stage 1 that passes
-the supplied checks and has five open findings from its own Reviewer. The Coordinator
-never declared the stage final and never sent a final report. Stages 2 to 4 were not
-started, so there is no dashboard.
+reset. For stage 1, this entry is what the band had committed when the limit hit: a
+stage 1 that passes the supplied checks and has five open findings from its own Reviewer.
+The Coordinator never declared that stage final and never sent a final report for it.
+Stage 2 was dispatched the next day in a room of its own (see "The stage 2 run").
+A stage 3 run was dispatched at 11:18 in a third room and was still going when this was
+written. Stage 4 was not started.
 
 **Every seat ran twice.** Band keeps one session per room for each seat. A practice room
 from earlier that morning had left one session per seat registered on the machine. As far
