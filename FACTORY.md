@@ -240,6 +240,40 @@ dependencies on every package, a plan with 1000 slots still takes about 1.8 s, o
 limit, and the cause was not found. The search for sets of upgrades is a heuristic with a
 time budget. The Reviewer's material is in `verification/stage-3/`.
 
+## The stage 4 run
+
+The stage 4 job went out two minutes after the stage 3 final report, in a fourth room
+(`room-4.json`), with the same seats and mandates, the same kind of job message and a hard
+stop at 11:47.
+
+| Time | Event |
+|---|---|
+| 11:34:20 | Job message sent to the Coordinator |
+| 11:34:59 | Handoff in one part to both other seats: the specification and 13 numbered requirements |
+| 11:35 | First commit: `stage-4/` as a copy of stage 3 (`dcab801`). The Reviewer commits its checklist and prepared probes (`70b558f`) |
+| 11:37 | First full revision `0736be9`: amendments, withdrawals, late scans, acceptances and time-aware exposures |
+| 11:39 | The Implementer commits a fix (`03e1596`): a read as of an earlier day had missed a flag that was accepted later |
+| 11:40 | The Reviewer's own check run on `0736be9` reports `claimed stage: 4`. It starts again on `03e1596` |
+| 11:42:33 | The Reviewer's verdict: accept `03e1596`, after its second check run (`claimed stage: 4`) and its own probes. It commits its results (`b3d75be`) |
+| 11:42:38 | The Coordinator's final entry: stage 4 is final at `03e1596` |
+
+**Result.** Stage 4 was final 8 minutes after its job message. The Reviewer prepared its
+checklist and probes while the Implementer was still writing the code. The first full
+revision came three and a half minutes after the job. According to the Coordinator's final
+entry, the Implementer's first check run failed one stage 4 test, where a read as of an
+earlier day missed a flag that was accepted later, and the Implementer fixed it in
+`03e1596` before review. The Reviewer ran the supplied checks on both revisions
+(`claimed stage: 4` each time) and ran its own probes against a service built from a clean
+export of `03e1596`. The probes cover 12 of the 13 numbered requirements. There was no
+rejection.
+
+Gaps the final entry leaves open: the specification names no endpoint for a failed upgrade
+(requirement 10), so the Reviewer could only confirm that a rescan with no change is
+accepted and leaves the state as it was. Performance on very large quarters was not
+measured. The band chose one reading where the specification is open: a withdrawn advisory
+exposes nothing on or after its withdrawal day. The Reviewer's material is in
+`verification/stage-4/`.
+
 ## What the runs cost
 
 The first table is the stage 1 run, measured after that run. `usage.json` now holds the
@@ -281,9 +315,9 @@ bill per token. The plan's 5-hour allowance stood at 45% used one minute before 
 and was exhausted 22 minutes after it. The Claude Code session I used to operate the run
 drew on the same allowance.
 
-The stage 2 and stage 3 runs on 22 December: 6 sessions, 216,596 output tokens, 858,573 cache-write tokens and
-30,033,387 cache-read tokens. These are the totals in `usage.json` minus the stage 1 numbers
-above. The plan's 5-hour allowance stood at 20% used before the stage 2 job and at 40% used
+The stage 2, stage 3 and stage 4 runs on 22 December: 9 sessions, 270,248 output tokens, 1,183,916 cache-write tokens and
+37,140,859 cache-read tokens. These are the totals in `usage.json` minus the stage 1 numbers
+above. The plan's 5-hour allowance stood at 20% used before the stage 2 job and at 43% used
 at the time of this write-up. The Claude Code session I used to operate the runs drew on the
 same allowance.
 
@@ -300,7 +334,7 @@ reset. For stage 1, this entry is what the band had committed when the limit hit
 stage 1 that passes the supplied checks and has five open findings from its own Reviewer.
 The Coordinator never declared that stage final and never sent a final report for it.
 Stage 2 was dispatched the next day in a room of its own (see "The stage 2 run").
-Stage 3 followed in a third room. A stage 4 run was dispatched in a fourth room and was still going when this was written.
+Stage 3 followed in a third room. Stage 4 followed in a fourth room (see "The stage 4 run").
 
 **Every seat ran twice.** Band keeps one session per room for each seat. A practice room
 from earlier that morning had left one session per seat registered on the machine. As far
