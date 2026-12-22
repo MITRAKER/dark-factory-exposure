@@ -774,9 +774,17 @@ class State:
         if got is None:
             got = State.from_json(copy.deepcopy(self.base), rebuild=True)
             for i, (d, ops) in enumerate(self.hist):
-                if i < cut and (as_of is None or d <= as_of):
+                if i >= cut:
+                    break
+                if as_of is None or d <= as_of:
                     for op in ops:
                         got.apply(op)
+                else:
+                    # a flag accepted later can say "exploited since" an earlier day: that is
+                    # known now about the earlier day
+                    for op in ops:
+                        if op[0] == "exploited" and op[1] in got.advisories:
+                            got.apply(op)
             self.asof_cache[ck] = got
         return got
 
