@@ -23,8 +23,142 @@ from urllib.parse import urlsplit, parse_qs
 
 ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 PKG_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
-VER_RE = re.compile(r"(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})")
 INT_RE = re.compile(r"[0-9]+")
+ECOSYSTEMS = ("plain", "wren", "heron", "crane")
+PK_RE = re.compile(r"(plain|wren|heron|crane)/[a-z0-9][a-z0-9-]{0,63}")
+
+# ---- versions. parse_version(eco, text) -> a comparable key, or None when the text is not a
+# version of that ecosystem. Two texts are "the same version" exactly when their keys are equal
+# (==), and the keys order (<) as the ecosystem orders versions.
+_N = r"(?:0|[1-9][0-9]{0,8})"
+_PLAIN = re.compile("(%s)\\.(%s)\\.(%s)" % (_N, _N, _N))
+_IDS = r"[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*"
+_WREN = re.compile("(%s)\\.(%s)\\.(%s)(?:-(%s))?(?:\\+(%s))?" % (_N, _N, _N, _IDS, _IDS))
+_HERON = re.compile("(?:(%s)!)?(%s(?:\\.%s){0,4})(?:(a|b|rc)(%s)|\\.(post|dev)(%s))?" % (_N, _N, _N, _N, _N))
+_CRANE = re.compile("(?:(%s):)?([0-9][0-9A-Za-z.+~]*)(?:-([0-9A-Za-z.+~]+))?" % _N)
+_DIGITS = re.compile(r"[0-9]+")
+_NUM = re.compile(_N)
+_HSUF = {"dev": 0, "a": 1, "b": 2, "rc": 3, "": 4, "post": 5}
+
+
+def _wren(t):
+    m = _WREN.fullmatch(t)
+    if not m:
+        return None
+    pre = ()
+    if m.group(4) is None:
+        pk = (1,)
+    else:
+        ids = []
+        for x in m.group(4).split("."):
+            if _DIGITS.fullmatch(x):
+                if not _NUM.fullmatch(x):
+                    return None
+                ids.append((0, int(x)))
+            else:
+                ids.append((1, x))
+        pk = (0, tuple(ids))
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)), pk)
+
+
+def _heron(t):
+    m = _HERON.fullmatch(t)
+    if not m:
+        return None
+    rel = [int(x) for x in m.group(2).split(".")]
+    while rel and rel[-1] == 0:
+        rel.pop()  # shorter release = followed by zeros
+    if m.group(3):
+        suf, num = m.group(3), int(m.group(4))
+    elif m.group(5):
+        suf, num = m.group(5), int(m.group(6))
+    else:
+        suf, num = "", 0
+    return (int(m.group(1) or 0), tuple(rel), _HSUF[suf], num)
+
+
+_PAD = ((0,), 0)
+
+
+def _cmp_pairs(a, b):
+    for i in range(max(len(a), len(b))):
+        x = a[i] if i < len(a) else _PAD
+        y = b[i] if i < len(b) else _PAD
+        if x != y:
+            return -1 if x < y else 1
+    return 0
+
+
+class PartKey(tuple):
+    """A crane upstream/revision part: pairs (non-digit run key, digit run value), with the
+    shorter part padded by empty runs when compared. Trailing empty pairs are stripped so ==
+    (tuple equality) means 'same'."""
+    __slots__ = ()
+
+    def __lt__(self, o):
+        return _cmp_pairs(self, o) < 0
+
+    def __le__(self, o):
+        return _cmp_pairs(self, o) <= 0
+
+    def __gt__(self, o):
+        return _cmp_pairs(self, o) > 0
+
+    def __ge__(self, o):
+        return _cmp_pairs(self, o) >= 0
+
+
+def _crane_part(s):
+    pairs = []
+    i, n = 0, len(s)
+    while i < n:
+        j = i
+        while j < n and not ("0" <= s[j] <= "9"):
+            j += 1
+        k = j
+        while k < n and "0" <= s[k] <= "9":
+            k += 1
+        w = []
+        for c in s[i:j]:
+            w.append(-1 if c == "~" else 1000 if c == "." else 1001 if c == "+" else ord(c))
+        w.append(0)
+        pairs.append((tuple(w), int(s[j:k]) if k > j else 0))
+        i = k
+    while pairs and pairs[-1] == _PAD:
+        pairs.pop()
+    return PartKey(pairs)
+
+
+def _crane(t):
+    m = _CRANE.fullmatch(t)
+    if not m:
+        return None
+    up, rev = m.group(2), m.group(3) if m.group(3) is not None else "0"
+    for part in (up, rev):
+        for r in _DIGITS.findall(part):
+            if len(r) > 9:
+                return None
+    return (int(m.group(1) or 0), _crane_part(up), _crane_part(rev))
+
+
+def _plain(t):
+    m = _PLAIN.fullmatch(t)
+    return None if not m else (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
+_PARSERS = {"plain": _plain, "wren": _wren, "heron": _heron, "crane": _crane}
+
+
+@lru_cache(maxsize=None)
+def parse_version(eco, t):
+    if len(t) > 64:
+        return None
+    return _PARSERS[eco](t)
+
+
+def vk(eco, t):
+    return parse_version(eco, t)
+
 
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 JOURNAL = os.path.join(DATA_DIR, "journal.log")
@@ -49,8 +183,20 @@ def is_day(x):
     return type(x) is int and x >= 0
 
 
-def valid_version(x):
-    return isinstance(x, str) and VER_RE.fullmatch(x) is not None
+def valid_version(eco, x):
+    return isinstance(x, str) and parse_version(eco, x) is not None
+
+
+def get_eco(obj):
+    """Ecosystem of a request object; absent means plain."""
+    e = obj.get("ecosystem", "plain")
+    if not isinstance(e, str) or e not in ECOSYSTEMS:
+        raise bad("ecosystem")
+    return e
+
+
+def pkey(eco, name):
+    return eco + "/" + name
 
 
 def bad(msg="invalid request"):
@@ -133,6 +279,39 @@ def fix_days(severity):
     return 180
 
 
+def adv_pkey(adv):
+    return adv["ecosystem"] + "/" + adv["package"]
+
+
+def convert_v1(st):
+    """Turn the state of a stage-1 export (every package in plain) into the stage-2 layout."""
+    if not isinstance(st, dict):
+        raise ValueError
+    out = dict(st)
+    out["deployments"] = {}
+    for did, d in st["deployments"].items():
+        d = dict(d)
+        d["packages"] = {"plain/" + p: v for p, v in d["packages"].items()}
+        out["deployments"][did] = d
+    out["releases"] = {"plain/" + p: v for p, v in st["releases"].items()}
+    out["advisories"] = {}
+    for aid, a in st["advisories"].items():
+        a = dict(a)
+        a["ecosystem"] = "plain"
+        out["advisories"][aid] = a
+    plans = {}
+    for k, pl in st["plans"].items():
+        pl = dict(pl)
+        pl["upgrades"] = [{"deployment_id": u["deployment_id"], "ecosystem": "plain",
+                           "package": u["package"], "version": u["version"]}
+                          for u in pl["upgrades"]]
+        plans[k] = pl
+    out["plans"] = plans
+    out["yanks"] = {}
+    out["freezes"] = {}
+    return out
+
+
 class State:
     def __init__(self, cfg):
         self.cfg = cfg
@@ -146,11 +325,17 @@ class State:
                                  "criticality": d["criticality"], "windows": list(d["windows"]),
                                  "packages": {}, "last_scan_day": None}
             for d in cfg["deployments"]}
-        self.releases = {}      # pkg -> {version: day}
-        self.rel_sorted = {}    # pkg -> sorted [(tuple, version)]
+        # a package key is "<ecosystem>/<name>" (names have no "/"): plain string order of the
+        # key equals the order "ecosystem, then name" because no ecosystem name prefixes another
+        self.releases = {}      # pk -> {version text: day}
+        self.rel_keys = {}      # pk -> sorted [version key]
+        self.rel_texts = {}     # pk -> [version text] parallel to rel_keys
+        self.yanks = {}         # pk -> {version text as released: day}
+        self.yanked = {}        # pk -> {version key}
+        self.freezes = {}       # deployment_id -> [[from, until]]
         self.advisories = {}    # id -> advisory dict
-        self.adv_by_pkg = {}    # pkg -> [advisory_id]
-        self.deps_by_pkg = {}   # pkg -> set(deployment_id)
+        self.adv_by_pkg = {}    # pk -> [advisory_id]
+        self.deps_by_pkg = {}   # pk -> set(deployment_id)
         self.exposures = {}     # (dep, adv) -> [opened_day, fix_by]
         self.exp_keys = []      # sorted list of (dep, adv)
         self.plans = {}         # day -> plan dict
@@ -176,6 +361,8 @@ class State:
             "held": sorted(self.held),
             "deployments": self.deployments,
             "releases": self.releases,
+            "yanks": self.yanks,
+            "freezes": self.freezes,
             "advisories": self.advisories,
             "exposures": [[d, a, self.exposures[(d, a)][0], self.exposures[(d, a)][1]]
                           for (d, a) in self.exp_keys],
@@ -211,7 +398,7 @@ class State:
             if not isinstance(d["packages"], dict):
                 raise ValueError
             for p, v in d["packages"].items():
-                if not PKG_RE.fullmatch(p) or not valid_version(v):
+                if not PK_RE.fullmatch(p) or not valid_version(p.split("/")[0], v):
                     raise ValueError
             if d["last_scan_day"] is not None and not is_day(d["last_scan_day"]):
                 raise ValueError
@@ -221,20 +408,34 @@ class State:
             for p in base["packages"]:
                 s.deps_by_pkg.setdefault(p, set()).add(did)
         for p, vs in j["releases"].items():
-            if not PKG_RE.fullmatch(p) or not isinstance(vs, dict):
+            if not PK_RE.fullmatch(p) or not isinstance(vs, dict):
                 raise ValueError
             for v, day in vs.items():
-                if not valid_version(v) or not is_day(day):
+                if not valid_version(p.split("/")[0], v) or not is_day(day):
                     raise ValueError
                 s.add_release(p, v, day)
+        for p, vs in j["yanks"].items():
+            if not PK_RE.fullmatch(p) or not isinstance(vs, dict):
+                raise ValueError
+            for v, day in vs.items():
+                if v not in s.releases.get(p, {}) or not is_day(day):
+                    raise ValueError
+                s.add_yank(p, v, day)
+        for did, fl in j["freezes"].items():
+            if did not in s.deployments or not isinstance(fl, list):
+                raise ValueError
+            for fr in fl:
+                if not (isinstance(fr, list) and len(fr) == 2 and is_day(fr[0]) and is_day(fr[1])):
+                    raise ValueError
+            s.freezes[did] = [list(fr) for fr in fl]
         for aid, a in j["advisories"].items():
-            check_keys(a, ["advisory_id", "package", "ranges", "severity", "likelihood",
-                           "published_day", "exploited_day"])
+            check_keys(a, ["advisory_id", "ecosystem", "package", "ranges", "severity",
+                           "likelihood", "published_day", "exploited_day"])
             if a["advisory_id"] != aid:
                 raise ValueError
             validate_adv(a, a["published_day"])
             s.advisories[aid] = a
-            s.adv_by_pkg.setdefault(a["package"], []).append(aid)
+            s.adv_by_pkg.setdefault(adv_pkey(a), []).append(aid)
         for d, a, od, fb in j["exposures"]:
             if d not in s.deployments or a not in s.advisories or not is_day(od) or not is_int(fb):
                 raise ValueError
@@ -254,9 +455,36 @@ class State:
         return s
 
     # ---- helpers
-    def add_release(self, pkg, ver, day):
-        self.releases.setdefault(pkg, {})[ver] = day
-        insort(self.rel_sorted.setdefault(pkg, []), (vt(ver), ver))
+    def add_release(self, pk, ver, day):
+        eco = pk.split("/", 1)[0]
+        self.releases.setdefault(pk, {})[ver] = day
+        key = vk(eco, ver)
+        keys = self.rel_keys.setdefault(pk, [])
+        i = bisect_left(keys, key)
+        keys.insert(i, key)
+        self.rel_texts.setdefault(pk, []).insert(i, ver)
+
+    def find_release(self, pk, ver):
+        """The released text that is the same version as `ver`, or None."""
+        eco = pk.split("/", 1)[0]
+        key = vk(eco, ver)
+        keys = self.rel_keys.get(pk)
+        if not keys:
+            return None
+        i = bisect_left(keys, key)
+        if i < len(keys) and keys[i] == key:
+            return self.rel_texts[pk][i]
+        return None
+
+    def add_yank(self, pk, ver, day):
+        self.yanks.setdefault(pk, {})[ver] = day
+        self.yanked.setdefault(pk, set()).add(vk(pk.split("/", 1)[0], ver))
+
+    def frozen(self, did, day):
+        for a, b in self.freezes.get(did, ()):
+            if a <= day <= b:
+                return True
+        return False
 
     def exp_open(self, d, a, opened, fix_by):
         key = (d, a)
@@ -272,10 +500,11 @@ class State:
             del self.exp_keys[i]
 
     def holds(self, adv, ver):
-        v = vt(ver)
+        eco = adv["ecosystem"]
+        v = vk(eco, ver)
         for r in adv["ranges"]:
-            if (r["introduced"] is None or v >= vt(r["introduced"])) and \
-               (r["fixed"] is None or v < vt(r["fixed"])):
+            if (r["introduced"] is None or v >= vk(eco, r["introduced"])) and \
+               (r["fixed"] is None or v < vk(eco, r["fixed"])):
                 return True
         return False
 
@@ -287,12 +516,17 @@ class State:
                 self.highest = op[1]
         elif kind == "release":
             self.add_release(op[1], op[2], op[3])
+        elif kind == "yank":
+            self.add_yank(op[1], op[2], op[3])
+        elif kind == "freeze":
+            self.freezes.setdefault(op[1], []).append([op[2], op[3]])
         elif kind == "advisory":
             a = op[1]
+            pk = adv_pkey(a)
             self.advisories[a["advisory_id"]] = a
-            self.adv_by_pkg.setdefault(a["package"], []).append(a["advisory_id"])
-            for did in self.deps_by_pkg.get(a["package"], ()):
-                ver = self.deployments[did]["packages"][a["package"]]
+            self.adv_by_pkg.setdefault(pk, []).append(a["advisory_id"])
+            for did in self.deps_by_pkg.get(pk, ()):
+                ver = self.deployments[did]["packages"][pk]
                 if self.holds(a, ver):
                     self.exp_open(did, a["advisory_id"], a["published_day"],
                                   a["published_day"] + fix_days(a["severity"]))
@@ -342,17 +576,21 @@ class State:
     # ---- views
     def dep_view(self, did):
         d = self.deployments[did]
+        out = []
+        for pk in sorted(d["packages"]):
+            eco, name = pk.split("/", 1)
+            out.append({"ecosystem": eco, "package": name, "version": d["packages"][pk]})
         return {"deployment_id": did, "team_id": d["team_id"], "criticality": d["criticality"],
-                "windows": list(d["windows"]),
-                "packages": [{"package": p, "version": d["packages"][p]} for p in sorted(d["packages"])],
+                "windows": list(d["windows"]), "packages": out,
                 "last_scan_day": d["last_scan_day"]}
 
     def exp_view(self, key):
         did, aid = key
         opened, fix_by = self.exposures[key]
         adv = self.advisories[aid]
-        return {"deployment_id": did, "advisory_id": aid, "package": adv["package"],
-                "version": self.deployments[did]["packages"][adv["package"]],
+        return {"deployment_id": did, "advisory_id": aid, "ecosystem": adv["ecosystem"],
+                "package": adv["package"],
+                "version": self.deployments[did]["packages"][adv_pkey(adv)],
                 "opened_day": opened, "fix_by": fix_by,
                 "exploited": adv["exploited_day"] is not None,
                 "overdue": self.highest > fix_by}
@@ -373,6 +611,7 @@ def validate_adv(body, day):
     """Shared advisory field validation (body for POST has advisory_id.. + day)."""
     if not isinstance(body["advisory_id"], str) or not ID_RE.fullmatch(body["advisory_id"]):
         raise bad("advisory_id")
+    eco = get_eco(body)
     if not isinstance(body["package"], str) or not PKG_RE.fullmatch(body["package"]):
         raise bad("package")
     r = body["ranges"]
@@ -381,10 +620,10 @@ def validate_adv(body, day):
     for x in r:
         check_keys(x, ["introduced", "fixed"])
         for k in ("introduced", "fixed"):
-            if x[k] is not None and not valid_version(x[k]):
+            if x[k] is not None and not valid_version(eco, x[k]):
                 raise bad("range " + k)
         if x["introduced"] is not None and x["fixed"] is not None and \
-                not vt(x["introduced"]) < vt(x["fixed"]):
+                not vk(eco, x["introduced"]) < vk(eco, x["fixed"]):
             raise bad("introduced must be older than fixed")
     if not is_int(body["severity"]) or not 0 <= body["severity"] <= 100:
         raise bad("severity")
