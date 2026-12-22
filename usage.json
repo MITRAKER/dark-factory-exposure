@@ -1,0 +1,15 @@
+{
+  "workspace": "/home/builder/work",
+  "sessions": 6,
+  "models": {
+    "claude-sonnet-5-5": {
+      "input": 580,
+      "cache_write": 984449,
+      "cache_read": 34213874,
+      "output": 339218,
+      "first": "2026-12-21T15:55:19.954Z",
+      "last": "2026-12-21T16:15:40.714Z",
+      "sessions": 6
+    }
+  }
+}
