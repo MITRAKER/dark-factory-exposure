@@ -54,9 +54,9 @@ def _wren(t):
             if _DIGITS.fullmatch(x):
                 if not _NUM.fullmatch(x):
                     return None
-                ids.append((0, int(x)))
+                ids.append((1, int(x)))  # numeric is NEWER than alphanumeric (spec)
             else:
-                ids.append((1, x))
+                ids.append((0, x))
         pk = (0, tuple(ids))
     return (int(m.group(1)), int(m.group(2)), int(m.group(3)), pk)
 
