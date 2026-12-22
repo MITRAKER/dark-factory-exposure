@@ -6,7 +6,7 @@ rnd = random.Random(seed); NT = int(sys.argv[2]) if len(sys.argv) > 2 else 60
 D = [{"deployment_id": "d1", "team_id": "t1", "criticality": 3, "windows": [0,1,2,3,4,5,6]}]
 def inr(v, r):
     return (r[0] is None or v >= r[0]) and (r[1] is None or v < r[1])
-bad = 0; nonempty = 0
+bad = 0; nonempty = 0; OUT = []
 for trial in range(NT):
     pk = ["p%d" % i for i in range(rnd.randint(2, 4))]
     vs = {p: sorted(rnd.sample(range(1, 6), rnd.randint(2, 4))) for p in pk}   # minor numbers
@@ -35,6 +35,7 @@ for trial in range(NT):
         r = adv(a, p, [R(None, ver(hi))], sev=50); assert r[0] == 201, r
     r = scan("d1", 0, [(None, p, ver(cur[p])) for p in pk]); assert r[0] == 200, r
     r = plan(1, S); assert r[0] == 201, r
+    OUT.append(r[1]['plan'])
     ups = {u["package"]: int(u["version"].split(".")[1]) for u in r[1]["plan"]["upgrades"]}
     def valid(Q):
         if len(Q) > S: return False
@@ -65,4 +66,7 @@ for trial in range(NT):
             if newly:
                 bad += 1; print("RULE4 VIOLATION seed", seed, trial, "plan", ups, "could add", add, "closing", newly, "S", S, "cur", cur, reqs, advs); break
 print("seed", seed, "trials", NT, "nonempty plans", nonempty, "bad", bad)
+
+import json, os
+if os.environ.get('PLAN_OUT'): json.dump(OUT, open(os.environ['PLAN_OUT'], 'w'), sort_keys=True)
 sys.exit(1 if bad else 0)
