@@ -1,4 +1,10 @@
-"""Exposure service, stage 3 (requires/via, dependency-aware plans, as_of history). Standard library only.
+"""Exposure service, stage 4 (amendments, withdrawals, late scans, `known`, accepted risk). Standard library only.
+
+Stage 4 design: exposures are no longer maintained incrementally. The State keeps a TIMELINE (every
+scan of every deployment, every published/amended/withdrawn event of every advisory, each stamped
+(day, acceptance sequence)) and ensure() recomputes the open exposures from it when a read needs
+them (cached until the next change). That gives "by moment" semantics for free, including late scans.
+as_of / known views replay the journalled requests (subset by day / by acceptance prefix).
 
 Design notes (for the next developer):
 * All state lives in memory (class State) and is made durable by an append-only journal
@@ -280,6 +286,15 @@ def fix_days(severity):
     return 180
 
 
+def in_ranges(eco, ranges, ver):
+    v = vk(eco, ver)
+    for r in ranges:
+        if (r["introduced"] is None or v >= vk(eco, r["introduced"])) and \
+           (r["fixed"] is None or v < vk(eco, r["fixed"])):
+            return True
+    return False
+
+
 def adv_pkey(adv):
     return adv["ecosystem"] + "/" + adv["package"]
 
@@ -383,6 +398,16 @@ class State:
         self.hist = []          # [[day, ops]] of every accepted request since base
         self.min_as_of = 0
         self.asof_cache = {}
+        # stage 4
+        self.nreq = 0           # accepted requests so far (the sequence stamp of the next is nreq+1)
+        self.scans = {}         # did -> sorted [(day, seq, {pk: version})]
+        self.scans_by_pkg = {}  # pk -> set(did)
+        self.adv_ev = {}        # aid -> [(day, seq, kind pub|amend|wd, ranges|None)]
+        self.accepts = {}       # (did, aid) -> [(from, until)]
+        self.accept_list = []
+        self.base_open = {}     # (did, aid) -> opened_day of exposures that came with an import
+        self.floor = 0          # highest day of an imported earlier-stage document
+        self._exp_ok = False
         self.reindex_tokens()
 
     # ---- token lookup
@@ -397,6 +422,13 @@ class State:
     def to_json(self, full=True):
         out = self._to_json()
         out["requires"] = self.req_text
+        out["floor"] = self.floor
+        out["timeline"] = {
+            "nreq": self.nreq,
+            "scans": {d: [[a, b, c] for a, b, c in v] for d, v in self.scans.items()},
+            "adv_ev": {a: [list(e) for e in v] for a, v in self.adv_ev.items()},
+            "accepts": [list(x) for x in self.accept_list],
+            "base_open": [[d, a, o] for (d, a), o in self.base_open.items()]}
         if full:
             out["base"] = self.base
             out["hist"] = self.hist
@@ -404,6 +436,7 @@ class State:
         return out
 
     def _to_json(self):
+        self.ensure()
         return {
             "reset": self.cfg,
             "tokens": {"feed": self.feed_token, "scanner": self.scanner_token,
@@ -480,16 +513,19 @@ class State:
             s.freezes[did] = [list(fr) for fr in fl]
         for aid, a in j["advisories"].items():
             check_keys(a, ["advisory_id", "ecosystem", "package", "ranges", "severity",
-                           "likelihood", "published_day", "exploited_day"])
+                           "likelihood", "published_day", "exploited_day"],
+                       ["amended_day", "withdrawn_day"])
             if a["advisory_id"] != aid:
                 raise ValueError
+            a.setdefault("amended_day", None)
+            a.setdefault("withdrawn_day", None)
             validate_adv(a, a["published_day"])
             s.advisories[aid] = a
             s.adv_by_pkg.setdefault(adv_pkey(a), []).append(aid)
         for d, a, od, fb in j["exposures"]:
             if d not in s.deployments or a not in s.advisories or not is_day(od) or not is_int(fb):
                 raise ValueError
-            s.exp_open(d, a, od, fb)
+            s.base_open[(d, a)] = od
         for k, v in j["plans"].items():
             if not is_day(int(k)) or v.get("day") != int(k):
                 raise ValueError
@@ -502,6 +538,33 @@ class State:
         if not is_day(j["highest"]):
             raise ValueError
         s.highest = j["highest"]
+        tl = j.get("timeline")
+        if tl is not None:
+            s.nreq = tl["nreq"]
+            for did, v in tl["scans"].items():
+                if did not in s.deployments:
+                    raise ValueError
+                s.scans[did] = [(a, b, c) for a, b, c in v]
+                for _, _, pk in s.scans[did]:
+                    for p in pk:
+                        s.scans_by_pkg.setdefault(p, set()).add(did)
+            for aid, v in tl["adv_ev"].items():
+                s.adv_ev[aid] = [tuple(e) for e in v]
+            for x in tl["accepts"]:
+                s.add_accept(*x)
+            s.base_open = {(d, a): o for d, a, o in tl["base_open"]}
+            s.floor = j.get("floor", 0)
+        else:
+            # a document of stage 1-3: its own history is not kept, so the timeline starts at the
+            # export: every deployment ran its packages from the start, advisories from publication
+            for did, d in s.deployments.items():
+                if d["packages"]:
+                    s.scans[did] = [(0, 0, dict(d["packages"]))]
+                    for p in d["packages"]:
+                        s.scans_by_pkg.setdefault(p, set()).add(did)
+            for aid, a in s.advisories.items():
+                s.adv_ev[aid] = [(a["published_day"], 0, "pub", a["ranges"])]
+            s.floor = j["highest"]
         if rebuild:
             return s
         if "hist" in j:
@@ -550,18 +613,67 @@ class State:
                 return True
         return False
 
-    def exp_open(self, d, a, opened, fix_by):
-        key = (d, a)
-        if key not in self.exposures:
-            insort(self.exp_keys, key)
-        self.exposures[key] = [opened, fix_by]
+    def add_accept(self, did, aid, frm, until):
+        self.accept_list.append((did, aid, frm, until))
+        self.accepts.setdefault((did, aid), []).append((frm, until))
 
-    def exp_close(self, d, a):
-        key = (d, a)
-        if key in self.exposures:
-            del self.exposures[key]
-            i = bisect_left(self.exp_keys, key)
-            del self.exp_keys[i]
+    def accepted_until(self, key, day):
+        best = None
+        for frm, until in self.accepts.get(key, ()):
+            if frm <= day <= until and (best is None or until > best):
+                best = until
+        return best
+
+    def ensure(self):
+        """Recompute the open exposures (those that hold now) from the timeline."""
+        if self._exp_ok:
+            return
+        exps = {}
+        for aid, evs in self.adv_ev.items():
+            adv = self.advisories.get(aid)
+            if adv is None:
+                continue
+            pk = adv_pkey(adv)
+            eco = adv["ecosystem"]
+            evs = sorted(evs, key=lambda e: (e[0], e[1]))
+            sev = fix_days(adv["severity"])
+            for did in self.scans_by_pkg.get(pk, ()):
+                scans = self.scans[did]
+                i = j = 0
+                ver = None
+                ranges = None
+                active = False
+                holding = False
+                start = None
+                ne, ns = len(evs), len(scans)
+                while i < ne or j < ns:
+                    if j >= ns or (i < ne and (evs[i][0], evs[i][1]) <= (scans[j][0], scans[j][1])):
+                        e = evs[i]
+                        i += 1
+                        key = (e[0], e[1])
+                        if e[2] == "wd":
+                            active = False
+                        else:
+                            active = active or e[2] == "pub"
+                            if e[3] is not None:
+                                ranges = e[3]
+                    else:
+                        sc = scans[j]
+                        j += 1
+                        key = (sc[0], sc[1])
+                        ver = sc[2].get(pk)
+                    h = active and ver is not None and in_ranges(eco, ranges, ver)
+                    if h and not holding:
+                        start = key
+                    holding = h
+                if holding:
+                    opened = start[0]
+                    if start[1] == 0 and (did, aid) in self.base_open:
+                        opened = self.base_open[(did, aid)]
+                    exps[(did, aid)] = [opened, opened + sev]
+        self.exposures = exps
+        self.exp_keys = sorted(exps)
+        self._exp_ok = True
 
     def holds(self, adv, ver):
         eco = adv["ecosystem"]
@@ -575,7 +687,10 @@ class State:
     # ---- ops (deterministic; used live and for replay)
     def apply(self, op):
         kind = op[0]
+        self._exp_ok = False
+        seq = self.nreq + 1
         if kind == "day":
+            self.nreq += 1
             if op[1] > self.highest:
                 self.highest = op[1]
         elif kind == "release":
@@ -587,35 +702,35 @@ class State:
         elif kind == "advisory":
             a = dict(op[1])  # a copy: the op lives on in the history, the advisory gets mutated
             pk = adv_pkey(a)
+            a.setdefault("amended_day", None)
+            a.setdefault("withdrawn_day", None)
             self.advisories[a["advisory_id"]] = a
             self.adv_by_pkg.setdefault(pk, []).append(a["advisory_id"])
-            for did in self.deps_by_pkg.get(pk, ()):
-                ver = self.deployments[did]["packages"][pk]
-                if self.holds(a, ver):
-                    self.exp_open(did, a["advisory_id"], a["published_day"],
-                                  a["published_day"] + fix_days(a["severity"]))
+            self.adv_ev[a["advisory_id"]] = [(a["published_day"], seq, "pub", a["ranges"])]
         elif kind == "exploited":
             self.advisories[op[1]]["exploited_day"] = op[2]
+        elif kind == "amend":
+            a = self.advisories[op[1]]
+            if op[2] is not None:
+                a["ranges"] = op[2]
+            if op[3] is not None:
+                a["severity"] = op[3]
+            a["amended_day"] = op[4]
+            self.adv_ev[op[1]].append((op[4], seq, "amend", op[2]))
+        elif kind == "withdraw":
+            self.advisories[op[1]]["withdrawn_day"] = op[2]
+            self.adv_ev[op[1]].append((op[2], seq, "wd", None))
+        elif kind == "accept":
+            self.add_accept(op[1], op[2], op[3], op[4])
         elif kind == "scan":
             did, pkgs, day = op[1], op[2], op[3]
             dep = self.deployments[did]
-            old = dep["packages"]
-            for p in old:
-                if p not in pkgs:
-                    self.deps_by_pkg[p].discard(did)
+            insort(self.scans.setdefault(did, []), (day, seq, dict(pkgs)))
             for p in pkgs:
-                self.deps_by_pkg.setdefault(p, set()).add(did)
-            dep["packages"] = dict(pkgs)
-            dep["last_scan_day"] = day
-            for p in set(old) | set(pkgs):
-                for aid in self.adv_by_pkg.get(p, ()):
-                    adv = self.advisories[aid]
-                    was = (did, aid) in self.exposures
-                    now = p in pkgs and self.holds(adv, pkgs[p])
-                    if was and not now:
-                        self.exp_close(did, aid)
-                    elif now and not was:
-                        self.exp_open(did, aid, day, day + fix_days(adv["severity"]))
+                self.scans_by_pkg.setdefault(p, set()).add(did)
+            dep["packages"] = dict(self.scans[did][-1][2])
+            if dep["last_scan_day"] is None or day > dep["last_scan_day"]:
+                dep["last_scan_day"] = day
         elif kind == "change":
             dep = self.deployments[op[1]]
             if op[2] is not None:
@@ -642,18 +757,27 @@ class State:
             self.hist.append([ops[-1][1], ops])
             self.asof_cache.clear()
 
-    def at(self, as_of):
-        """The state as it stood at the end of day `as_of` (live state when nothing is later)."""
-        if as_of is None or as_of >= self.highest:
+    def at(self, as_of, known=None):
+        """The state as it stood at the end of day `as_of` (live state when nothing is later),
+        optionally as known at the end of day `known`: only the requests accepted before the first
+        accepted request with a day greater than `known`."""
+        cut = len(self.hist)
+        if known is not None:
+            for i, (d, _) in enumerate(self.hist):
+                if d > known:
+                    cut = i
+                    break
+        if (as_of is None or as_of >= self.highest) and cut == len(self.hist):
             return self
-        got = self.asof_cache.get(as_of)
+        ck = (as_of, cut)
+        got = self.asof_cache.get(ck)
         if got is None:
             got = State.from_json(copy.deepcopy(self.base), rebuild=True)
-            for d, ops in self.hist:
-                if d <= as_of:
+            for i, (d, ops) in enumerate(self.hist):
+                if i < cut and (as_of is None or d <= as_of):
                     for op in ops:
                         got.apply(op)
-            self.asof_cache[as_of] = got
+            self.asof_cache[ck] = got
         return got
 
     def via(self, did, pk):
@@ -700,17 +824,21 @@ class State:
         did, aid = key
         opened, fix_by = self.exposures[key]
         adv = self.advisories[aid]
+        au = self.accepted_until(key, day)
         return {"deployment_id": did, "advisory_id": aid, "ecosystem": adv["ecosystem"],
                 "package": adv["package"],
                 "version": self.deployments[did]["packages"][adv_pkey(adv)],
                 "opened_day": opened, "fix_by": fix_by,
                 "exploited": adv["exploited_day"] is not None and adv["exploited_day"] <= day,
-                "overdue": day > fix_by, "via": self.via(did, adv_pkey(adv))}
+                "overdue": day > fix_by and au is None, "accepted_until": au,
+                "via": self.via(did, adv_pkey(adv))}
 
     def weight(self, key, day):
         did, aid = key
         adv = self.advisories[aid]
         fix_by = self.exposures[key][1]
+        if self.accepted_until(key, day) is not None:
+            return 0
         w = self.deployments[did]["criticality"] * adv["severity"]
         if adv["exploited_day"] is not None and adv["exploited_day"] <= day:
             w *= 10
@@ -864,6 +992,8 @@ def route(method, path):
             return ("yank", {"feed"}, {})
         if seg[0] == "freezes" and method == "POST":
             return ("freeze", {"team", "ops"}, {})
+        if seg[0] == "acceptances" and method == "POST":
+            return ("acceptance", {"team", "ops"}, {})
         if seg[0] == "plans" and method == "POST":
             return ("plan", {"ops"}, {})
         if seg[0] == "summary" and method == "GET":
@@ -878,6 +1008,10 @@ def route(method, path):
     elif n == 3:
         if seg[0] == "advisories" and seg[2] == "exploited" and method == "POST":
             return ("exploited", {"feed"}, {"advisory_id": seg[1]})
+        if seg[0] == "advisories" and seg[2] == "amendments" and method == "POST":
+            return ("amend", {"feed"}, {"advisory_id": seg[1]})
+        if seg[0] == "advisories" and seg[2] == "withdrawal" and method == "POST":
+            return ("withdraw", {"feed"}, {"advisory_id": seg[1]})
         if seg[0] == "deployments" and seg[2] == "scans" and method == "POST":
             return ("scan", {"scanner"}, {"deployment_id": seg[1]})
         if seg[0] == "deployments" and seg[2] == "changes" and method == "POST":
@@ -951,9 +1085,12 @@ def handle(method, rawpath, headers, raw):
         raise ApiError(409, "idempotency_key_reuse", "key used with a different request")
     # 6+7. stale_time, then state; any outcome from here on is recorded for replays
     try:
-        if day < STATE.highest:
+        if name == "scan":
+            if day < max(STATE.highest - 14, STATE.floor):
+                raise ApiError(409, "stale_time", "day is too old")
+        elif day < STATE.highest:
             raise ApiError(409, "stale_time", "day is older than the highest accepted day")
-        if name == "freeze":
+        if name in ("freeze", "acceptance"):
             status, resp, ops = run(STATE, parsed, params, day, role, ident)
         elif name == "release":
             status, resp, ops = r_release3(STATE, parsed, params, day, body)
@@ -1086,23 +1223,112 @@ def r_advisory(st, b, params, day):
            "package": b["package"],
            "ranges": [{"introduced": r["introduced"], "fixed": r["fixed"]} for r in b["ranges"]],
            "severity": b["severity"], "likelihood": b["likelihood"],
-           "published_day": day, "exploited_day": None}
+           "published_day": day, "exploited_day": None, "amended_day": None, "withdrawn_day": None}
     return 201, {"advisory": json.loads(json.dumps(adv))}, [("advisory", adv)]
 
 
 def p_exploited(body):
-    check_keys(body, ["day"])
+    check_keys(body, ["day"], ["since"])
     need_day(body)
+    if "since" in body and (not is_int(body["since"]) or not 0 <= body["since"] <= body["day"]):
+        raise bad("since")
     return body
 
 
 def r_exploited(st, b, params, day):
     aid = params["advisory_id"]
-    if st.advisories[aid]["exploited_day"] is not None:
+    cur = st.advisories[aid]
+    if cur["withdrawn_day"] is not None:
+        raise ApiError(409, "withdrawn", "advisory is withdrawn")
+    since = b.get("since", day)
+    if since < cur["published_day"]:
+        raise ApiError(409, "before_publication", "since is before publication")
+    if cur["exploited_day"] is not None:
         raise ApiError(409, "already_exploited", "already exploited")
-    adv = dict(st.advisories[aid])
-    adv["exploited_day"] = day
-    return 200, {"advisory": adv}, [("exploited", aid, day)]
+    adv = dict(cur)
+    adv["exploited_day"] = since
+    return 200, {"advisory": adv}, [("exploited", aid, since)]
+
+
+def p_amend(body):
+    check_keys(body, ["day"], ["ranges", "severity"])
+    need_day(body)
+    if "ranges" not in body and "severity" not in body:
+        raise bad("ranges or severity required")
+    if "ranges" in body:
+        r = body["ranges"]
+        if not isinstance(r, list) or not 1 <= len(r) <= 10:
+            raise bad("ranges")
+        for x in r:
+            check_keys(x, ["introduced", "fixed"])
+    if "severity" in body and (not is_int(body["severity"]) or not 0 <= body["severity"] <= 100):
+        raise bad("severity")
+    return body
+
+
+def r_amend(st, b, params, day):
+    aid = params["advisory_id"]
+    cur = st.advisories[aid]
+    eco = cur["ecosystem"]
+    ranges = None
+    if "ranges" in b:
+        ranges = [{"introduced": x["introduced"], "fixed": x["fixed"]} for x in b["ranges"]]
+        for x in ranges:
+            for k in ("introduced", "fixed"):
+                if x[k] is not None and not valid_version(eco, x[k]):
+                    raise bad("range " + k)
+            if x["introduced"] is not None and x["fixed"] is not None and \
+                    not vk(eco, x["introduced"]) < vk(eco, x["fixed"]):
+                raise bad("introduced must be older than fixed")
+    if cur["withdrawn_day"] is not None:
+        raise ApiError(409, "withdrawn", "advisory is withdrawn")
+    sev = b.get("severity")
+    adv = json.loads(json.dumps(cur))
+    if ranges is not None:
+        adv["ranges"] = ranges
+    if sev is not None:
+        adv["severity"] = sev
+    adv["amended_day"] = day
+    return 200, {"advisory": adv}, [("amend", aid, ranges, sev, day)]
+
+
+def p_withdraw(body):
+    check_keys(body, ["day"])
+    need_day(body)
+    return body
+
+
+def r_withdraw(st, b, params, day):
+    aid = params["advisory_id"]
+    cur = st.advisories[aid]
+    if cur["withdrawn_day"] is not None:
+        raise ApiError(409, "withdrawn", "advisory is withdrawn")
+    adv = json.loads(json.dumps(cur))
+    adv["withdrawn_day"] = day
+    return 200, {"advisory": adv}, [("withdraw", aid, day)]
+
+
+def p_acceptance(body):
+    check_keys(body, ["deployment_id", "advisory_id", "until", "day"])
+    need_day(body)
+    for k in ("deployment_id", "advisory_id"):
+        if not isinstance(body[k], str) or not ID_RE.fullmatch(body[k]):
+            raise bad(k)
+    if not is_day(body["until"]) or body["until"] < body["day"]:
+        raise bad("until")
+    return body
+
+
+def r_acceptance(st, b, params, day, role=None, ident=None):
+    dep = st.deployments.get(b["deployment_id"])
+    if dep is None or (role == "team" and dep["team_id"] != ident):
+        raise ApiError(404, "not_found", "unknown deployment")
+    st.ensure()
+    if (b["deployment_id"], b["advisory_id"]) not in st.exposures:
+        raise ApiError(409, "not_exposed", "no open exposure")
+    return 201, {"acceptance": {"deployment_id": b["deployment_id"], "advisory_id": b["advisory_id"],
+                                "from": day, "until": b["until"]}}, \
+        [("accept", b["deployment_id"], b["advisory_id"], day, b["until"])]
 
 
 def p_scan(body):
@@ -1134,11 +1360,14 @@ def r_scan(st, pkgs, params, day):
     ops = [("scan", did, pkgs, day)]
     # response is built from the post-scan view, computed without mutating state
     d = st.deployments[did]
+    # a late scan (lower day than an earlier-accepted scan) leaves what the deployment runs alone
+    shown = pkgs if (not st.scans.get(did) or day >= st.scans[did][-1][0]) else d["packages"]
+    last = day if d["last_scan_day"] is None else max(day, d["last_scan_day"])
     view = {"deployment_id": did, "team_id": d["team_id"], "criticality": d["criticality"],
             "windows": list(d["windows"]),
             "packages": [{"ecosystem": p.split("/", 1)[0], "package": p.split("/", 1)[1],
-                          "version": pkgs[p]} for p in sorted(pkgs)],
-            "last_scan_day": day}
+                          "version": shown[p]} for p in sorted(shown)],
+            "last_scan_day": last}
     return 200, {"deployment": view}, ops
 
 
@@ -1241,12 +1470,13 @@ def make_plan(st, day, slots):
     smallest such set and walk again. Packages with no requirements never need the set step."""
     if slots == 0:
         return []
+    st.ensure()
     dow = day % 7
     order = []
     for key in st.exp_keys:
         did = key[0]
         dep = st.deployments[did]
-        if dow not in dep["windows"] or st.frozen(did, day):
+        if dow not in dep["windows"] or st.frozen(did, day) or st.accepted_until(key, day) is not None:
             continue
         order.append((-st.weight(key, day), did, key[1]))
     order.sort()
@@ -1407,6 +1637,8 @@ WRITERS = {
     "exploited": (p_exploited, r_exploited), "scan": (p_scan, r_scan),
     "change": (p_change, r_change), "token": (p_token, r_token), "plan": (p_plan, r_plan),
     "yank": (p_yank, r_yank), "freeze": (p_freeze, r_freeze),
+    "amend": (p_amend, r_amend), "withdraw": (p_withdraw, r_withdraw),
+    "acceptance": (p_acceptance, r_acceptance),
 }
 
 
@@ -1429,6 +1661,18 @@ def parse_as_of(st, q):
     return d
 
 
+def parse_known(st, q, as_of):
+    v = q.get("known")
+    if v is None:
+        return None
+    if as_of is None or len(v) != 1 or not INT_RE.fullmatch(v[0]):
+        raise bad("known")
+    k = int(v[0])
+    if k < as_of or k < st.floor or k > st.highest:
+        raise bad("known")
+    return k
+
+
 def g_dep(st, role, ident, params, q):
     as_of = parse_as_of(st, q)
     return 200, {"deployment": st.at(as_of).dep_view(params["deployment_id"])}
@@ -1436,12 +1680,14 @@ def g_dep(st, role, ident, params, q):
 
 def g_summary(st, role, ident, params, q):
     as_of = parse_as_of(st, q)
-    h = st.at(as_of)
+    known = parse_known(st, q, as_of)
+    h = st.at(as_of, known)
+    h.ensure()
     day = st.highest if as_of is None else as_of
     n = over = expl = risk = 0
     for key in h.exp_keys:
         n += 1
-        if day > h.exposures[key][1]:
+        if day > h.exposures[key][1] and h.accepted_until(key, day) is None:
             over += 1
         ed = h.advisories[key[1]]["exploited_day"]
         if ed is not None and ed <= day:
@@ -1480,8 +1726,10 @@ def g_exposures(st, role, ident, params, q):
         if len(parts) != 2 or not all(ID_RE.fullmatch(x) for x in parts):
             raise bad("after")
     as_of = parse_as_of(st, q)
+    known = parse_known(st, q, as_of)
     day = st.highest if as_of is None else as_of
-    st = st.at(as_of)
+    st = st.at(as_of, known)
+    st.ensure()
     if parts is not None:
         start = bisect_right(st.exp_keys, (parts[0], parts[1]))
     if dep_id is not None:
@@ -1527,12 +1775,12 @@ def handle_test(method, path, raw):
         STATE = new
         return 204, None
     if path == "/_test/export" and method == "GET":
-        return 200, {"format": "exposure-state", "version": 3, "state": STATE.to_json()}
+        return 200, {"format": "exposure-state", "version": 4, "state": STATE.to_json()}
     if path == "/_test/import" and method == "POST":
         try:
             doc = json.loads(raw.decode("utf-8")) if raw else None
             if not isinstance(doc, dict) or doc.get("format") != "exposure-state" \
-                    or doc.get("version") not in (1, 2, 3) \
+                    or doc.get("version") not in (1, 2, 3, 4) \
                     or set(doc) != {"format", "version", "state"}:
                 raise ValueError
             # version 1 is the stage-1 service's export: every package in plain
