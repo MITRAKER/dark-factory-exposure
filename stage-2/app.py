@@ -1112,8 +1112,8 @@ def make_plan(st, day, slots):
             continue
         eco = adv["ecosystem"]
         full = used >= slots
-        if full and eco == "plain":
-            continue
+        if full and (eco == "plain" or pk not in shared):
+            continue  # no slot left and nothing to share
         keys = st.rel_keys.get(pk)
         if not keys:
             continue
