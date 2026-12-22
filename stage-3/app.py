@@ -1,4 +1,4 @@
-"""Exposure service, stage 2 (ecosystems, yanks, freezes, dashboard). Standard library only.
+"""Exposure service, stage 3 (requires/via, dependency-aware plans, as_of history). Standard library only.
 
 Design notes (for the next developer):
 * All state lives in memory (class State) and is made durable by an append-only journal
@@ -10,6 +10,7 @@ Design notes (for the next developer):
 * One global lock serialises every request: writes are consistent, a concurrent duplicate
   Idempotency-Key cannot apply twice. Handlers are O(small) so 50 in flight stays < 1 s.
 """
+import copy
 import json
 import os
 import re
@@ -312,6 +313,38 @@ def convert_v1(st):
     return out
 
 
+def reqs_of(st, pk, ver):
+    if not st.has_req:
+        return ()
+    return st.reqs.get(pk, {}).get(vk(pk.split("/", 1)[0], ver), ())
+
+
+def req_holds(eco, lo, hi, v):
+    if v is None:
+        return False
+    k = vk(eco, v)
+    return (lo is None or k >= lo) and (hi is None or k < hi)
+
+
+def violations(st, pkgs, upgraded):
+    """Rule 3, third sentence: with `pkgs` the deployment's packages after the upgrades in
+    `upgraded`, the (a, b) pairs where a's requirement on b does not hold although a or b is
+    upgraded."""
+    out = []
+    if not st.has_req:
+        return out
+    for q, ver in pkgs.items():
+        rs = reqs_of(st, q, ver)
+        if not rs:
+            continue
+        eco = q.split("/", 1)[0]
+        qu = q in upgraded
+        for r, lo, hi in rs:
+            if (qu or r in upgraded) and not req_holds(eco, lo, hi, pkgs.get(r)):
+                out.append((q, r))
+    return out
+
+
 class State:
     def __init__(self, cfg):
         self.cfg = cfg
@@ -342,6 +375,14 @@ class State:
         self.idem = {}          # scope -> key -> [fingerprint, status, body]
         self.highest = 0
         self.token_index = {}
+        # stage 3: requirements per release, history for as_of
+        self.req_text = {}      # pk -> {version text: [[package name, introduced, fixed]]}
+        self.reqs = {}          # pk -> {version key: [(required pk, lo key|None, hi key|None)]}
+        self.has_req = False
+        self.base = None        # json snapshot the history starts from (reset or import)
+        self.hist = []          # [[day, ops]] of every accepted request since base
+        self.min_as_of = 0
+        self.asof_cache = {}
         self.reindex_tokens()
 
     # ---- token lookup
@@ -353,7 +394,16 @@ class State:
         self.token_index = idx
 
     # ---- serialisation
-    def to_json(self):
+    def to_json(self, full=True):
+        out = self._to_json()
+        out["requires"] = self.req_text
+        if full:
+            out["base"] = self.base
+            out["hist"] = self.hist
+            out["min_as_of"] = self.min_as_of
+        return out
+
+    def _to_json(self):
         return {
             "reset": self.cfg,
             "tokens": {"feed": self.feed_token, "scanner": self.scanner_token,
@@ -372,7 +422,7 @@ class State:
         }
 
     @staticmethod
-    def from_json(j):
+    def from_json(j, rebuild=False):
         cfg = validate_config(j["reset"])
         s = State(cfg)
         tk = j["tokens"]
@@ -413,7 +463,7 @@ class State:
             for v, day in vs.items():
                 if not valid_version(p.split("/")[0], v) or not is_day(day):
                     raise ValueError
-                s.add_release(p, v, day)
+                s.add_release(p, v, day, j.get("requires", {}).get(p, {}).get(v, ()))
         for p, vs in j["yanks"].items():
             if not PK_RE.fullmatch(p) or not isinstance(vs, dict):
                 raise ValueError
@@ -452,13 +502,27 @@ class State:
         if not is_day(j["highest"]):
             raise ValueError
         s.highest = j["highest"]
+        if rebuild:
+            return s
+        if "hist" in j:
+            s.base, s.hist, s.min_as_of = j["base"], j["hist"], j["min_as_of"]
+        else:
+            # a document of an earlier stage: its history is not known, so it reads as of its end
+            s.base = copy.deepcopy(s.to_json(False))
+            s.min_as_of = s.highest
         return s
 
     # ---- helpers
-    def add_release(self, pk, ver, day):
+    def add_release(self, pk, ver, day, requires=()):
         eco = pk.split("/", 1)[0]
         self.releases.setdefault(pk, {})[ver] = day
         key = vk(eco, ver)
+        if requires:
+            self.has_req = True
+            self.req_text.setdefault(pk, {})[ver] = [list(r) for r in requires]
+            self.reqs.setdefault(pk, {})[key] = [
+                (eco + "/" + r[0], None if r[1] is None else vk(eco, r[1]),
+                 None if r[2] is None else vk(eco, r[2])) for r in requires]
         keys = self.rel_keys.setdefault(pk, [])
         i = bisect_left(keys, key)
         keys.insert(i, key)
@@ -515,13 +579,13 @@ class State:
             if op[1] > self.highest:
                 self.highest = op[1]
         elif kind == "release":
-            self.add_release(op[1], op[2], op[3])
+            self.add_release(op[1], op[2], op[3], op[4] if len(op) > 4 else ())
         elif kind == "yank":
             self.add_yank(op[1], op[2], op[3])
         elif kind == "freeze":
             self.freezes.setdefault(op[1], []).append([op[2], op[3]])
         elif kind == "advisory":
-            a = op[1]
+            a = dict(op[1])  # a copy: the op lives on in the history, the advisory gets mutated
             pk = adv_pkey(a)
             self.advisories[a["advisory_id"]] = a
             self.adv_by_pkg.setdefault(pk, []).append(a["advisory_id"])
@@ -573,6 +637,52 @@ class State:
         else:
             raise ValueError("bad op " + str(kind))
 
+    def record(self, ops):
+        if ops and ops[-1][0] == "day":
+            self.hist.append([ops[-1][1], ops])
+            self.asof_cache.clear()
+
+    def at(self, as_of):
+        """The state as it stood at the end of day `as_of` (live state when nothing is later)."""
+        if as_of is None or as_of >= self.highest:
+            return self
+        got = self.asof_cache.get(as_of)
+        if got is None:
+            got = State.from_json(copy.deepcopy(self.base), rebuild=True)
+            for d, ops in self.hist:
+                if d <= as_of:
+                    for op in ops:
+                        got.apply(op)
+            self.asof_cache[as_of] = got
+        return got
+
+    def via(self, did, pk):
+        pkgs = self.deployments[did]["packages"]
+        rev = {}
+        for q, ver in pkgs.items():
+            for r in reqs_of(self, q, ver):
+                if r[0] in pkgs and r[0] != q:
+                    rev.setdefault(r[0], set()).add(q)
+        seen = {pk}
+        stack = [pk]
+        tops = []
+        while stack:
+            x = stack.pop()
+            ins = rev.get(x)
+            if not ins:
+                tops.append(x)
+                continue
+            for q in ins:
+                if q not in seen:
+                    seen.add(q)
+                    stack.append(q)
+        names = []
+        for t in sorted(tops):
+            n = t.split("/", 1)[1]
+            if n not in names:
+                names.append(n)
+        return names
+
     # ---- views
     def dep_view(self, did):
         d = self.deployments[did]
@@ -584,7 +694,9 @@ class State:
                 "windows": list(d["windows"]), "packages": out,
                 "last_scan_day": d["last_scan_day"]}
 
-    def exp_view(self, key):
+    def exp_view(self, key, day=None):
+        if day is None:
+            day = self.highest
         did, aid = key
         opened, fix_by = self.exposures[key]
         adv = self.advisories[aid]
@@ -592,8 +704,8 @@ class State:
                 "package": adv["package"],
                 "version": self.deployments[did]["packages"][adv_pkey(adv)],
                 "opened_day": opened, "fix_by": fix_by,
-                "exploited": adv["exploited_day"] is not None,
-                "overdue": self.highest > fix_by}
+                "exploited": adv["exploited_day"] is not None and adv["exploited_day"] <= day,
+                "overdue": day > fix_by, "via": self.via(did, adv_pkey(adv))}
 
     def weight(self, key, day):
         did, aid = key
@@ -698,6 +810,7 @@ def replay():
             else:
                 for op in rec["ops"]:
                     STATE.apply(op)
+                STATE.record(rec["ops"])
                 if rec.get("idem"):
                     scope, key, ent = rec["idem"]
                     STATE.idem.setdefault(scope, {})[key] = ent
@@ -708,6 +821,7 @@ def replay():
                 os.fsync(f.fileno())
     if STATE is None:
         STATE = State(empty_config())
+        STATE.base = copy.deepcopy(STATE.to_json(False))
         J.rewrite({"snapshot": STATE.to_json()})
     else:
         J.open_append()
@@ -721,6 +835,7 @@ def commit(ops, idem):
     J.append(rec)
     for op in ops:
         STATE.apply(op)
+    STATE.record(ops)
     if idem:
         STATE.idem.setdefault(idem[0], {})[idem[1]] = idem[2]
 
@@ -840,6 +955,8 @@ def handle(method, rawpath, headers, raw):
             raise ApiError(409, "stale_time", "day is older than the highest accepted day")
         if name == "freeze":
             status, resp, ops = run(STATE, parsed, params, day, role, ident)
+        elif name == "release":
+            status, resp, ops = r_release3(STATE, parsed, params, day, body)
         else:
             status, resp, ops = run(STATE, parsed, params, day)
     except ApiError as e:
@@ -861,23 +978,53 @@ def need_day(body):
 
 
 def p_release(body):
-    check_keys(body, ["package", "version", "day"], ["ecosystem"])
+    check_keys(body, ["package", "version", "day"], ["ecosystem", "requires"])
     need_day(body)
     eco = get_eco(body)
     if not isinstance(body["package"], str) or not PKG_RE.fullmatch(body["package"]):
         raise bad("package")
     if not valid_version(eco, body["version"]):
         raise bad("version")
-    return body
+    reqs = body.get("requires", [])
+    if not isinstance(reqs, list) or len(reqs) > 10:
+        raise bad("requires")
+    seen = set()
+    out = []
+    for r in reqs:
+        check_keys(r, ["package", "range"])
+        p = r["package"]
+        if not isinstance(p, str) or not PKG_RE.fullmatch(p) or p == body["package"] or p in seen:
+            raise bad("requires package")
+        seen.add(p)
+        rg = r["range"]
+        check_keys(rg, [], ["introduced", "fixed"])
+        lo, hi = rg.get("introduced"), rg.get("fixed")
+        for x in (lo, hi):
+            if x is not None and not valid_version(eco, x):
+                raise bad("requires range")
+        if lo is not None and hi is not None and not vk(eco, lo) < vk(eco, hi):
+            raise bad("introduced must be older than fixed")
+        out.append([p, lo, hi])
+    return out
+
+
+def req_json(lst):
+    return [{"package": p, "range": {"introduced": lo, "fixed": hi}} for p, lo, hi in lst]
 
 
 def r_release(st, b, params, day):
-    eco = b.get("ecosystem", "plain")
-    pk = pkey(eco, b["package"])
-    if st.find_release(pk, b["version"]) is not None:
+    raise AssertionError  # replaced below (needs the parsed requires)
+
+
+def r_release3(st, parsed, params, day, body):
+    eco = body.get("ecosystem", "plain")
+    pk = pkey(eco, body["package"])
+    if st.find_release(pk, body["version"]) is not None:
         raise ApiError(409, "already_released", "already released")
-    return 201, {"release": {"ecosystem": eco, "package": b["package"], "version": b["version"],
-                             "day": day}}, [("release", pk, b["version"], day)]
+    return 201, {"release": {"ecosystem": eco, "package": body["package"],
+                             "version": body["version"], "day": day,
+                             "requires": req_json(parsed)}}, \
+        [("release", pk, body["version"], day, parsed)]
 
 
 def p_yank(body):
@@ -1083,13 +1230,15 @@ def r_plan(st, b, params, day):
 
 
 def make_plan(st, day, slots):
-    """The starting policy of section 14, in ecosystem terms. Walk the open exposures of
-    deployments that have a window today, are not frozen today and that some released,
-    non-yanked, newer version closes, heaviest first (ties: deployment_id, advisory_id). For an
-    exposure whose (deployment, package) has no upgrade yet, add an upgrade to the OLDEST such
-    version that fits the slots; a wren/heron/crane upgrade to a version another upgrade already
-    goes to shares that slot, a plain upgrade always takes a new one. An exposure no version
-    closes within the slots is passed over and the walk continues to the end of the list."""
+    """The starting policy of section 14 with the stage-3 change.
+    Walk the open exposures of deployments that have a window today and are not frozen, heaviest
+    first (ties: deployment_id, advisory_id). For an exposure whose (deployment, package) has no
+    upgrade yet, add an upgrade to the OLDEST released, non-yanked, newer version that closes it,
+    that fits the slots (a wren/heron/crane upgrade to a version another upgrade already goes to
+    shares that slot) and that rule 3 allows together with the deployment's upgrades so far.
+    When a walk added something, walk again. When it added nothing, take the first exposure that
+    a SET of upgrades of its deployment would close (rule 3 holding for the whole set), add a
+    smallest such set and walk again. Packages with no requirements never need the set step."""
     if slots == 0:
         return []
     dow = day % 7
@@ -1101,41 +1250,152 @@ def make_plan(st, day, slots):
             continue
         order.append((-st.weight(key, day), did, key[1]))
     order.sort()
-    planned = {}      # (did, pk) -> upgrade
+    order = [(did, aid, st.advisories[aid], adv_pkey(st.advisories[aid])) for _, did, aid in order]
+    planned = {}      # did -> {pk: version text}
     shared = {}       # pk -> {version key} already taking a slot (non-plain only)
-    used = 0
+    used = [0]
     ups = []
-    for _, did, aid in order:
-        adv = st.advisories[aid]
-        pk = adv_pkey(adv)
-        if (did, pk) in planned:
-            continue
-        eco = adv["ecosystem"]
-        full = used >= slots
-        if full and (eco == "plain" or pk not in shared):
-            continue  # no slot left and nothing to share
+    adds = {}         # did -> number of upgrades added (stamp)
+    sadds = {}        # pk -> number of shared versions added (stamp)
+    has_req = st.has_req
+
+    def cost(chosen):
+        c = 0
+        for pk, text in chosen.items():
+            eco = pk.split("/", 1)[0]
+            if eco == "plain" or vk(eco, text) not in shared.get(pk, ()):
+                c += 1
+        return c
+
+    def commit_up(did, pk, text):
+        eco, name = pk.split("/", 1)
+        planned.setdefault(did, {})[pk] = text
+        ups.append({"deployment_id": did, "ecosystem": eco, "package": name, "version": text})
+        k = vk(eco, text)
+        if eco == "plain" or k not in shared.get(pk, ()):
+            used[0] += 1
+            if eco != "plain":
+                shared.setdefault(pk, set()).add(k)
+                sadds[pk] = sadds.get(pk, 0) + 1
+        adds[did] = adds.get(did, 0) + 1
+
+    def candidates(pk, did):
         keys = st.rel_keys.get(pk)
         if not keys:
-            continue
+            return
+        eco = pk.split("/", 1)[0]
         cur = vk(eco, st.deployments[did]["packages"][pk])
         texts = st.rel_texts[pk]
         yk = st.yanked.get(pk, ())
-        sh = shared.get(pk, ())
         for i in range(bisect_right(keys, cur), len(keys)):
-            k = keys[i]
-            if k in yk or st.holds(adv, texts[i]):
+            if keys[i] not in yk:
+                yield texts[i]
+
+    def single(did, adv, pk):
+        eco = adv["ecosystem"]
+        left = slots - used[0]
+        base = st.deployments[did]["packages"]
+        cur = planned.get(did, {})
+        sh = shared.get(pk, ())
+        for text in candidates(pk, did):
+            if st.holds(adv, text):
                 continue
-            share = k in sh
-            if full and not share:
+            if left <= 0 and not (eco != "plain" and vk(eco, text) in sh):
                 continue
-            up = {"deployment_id": did, "ecosystem": eco, "package": adv["package"],
-                  "version": texts[i]}
-            planned[(did, pk)] = up
-            ups.append(up)
-            if not share:
-                used += 1
-                if eco != "plain":
-                    shared.setdefault(pk, set()).add(k)
+            if has_req:
+                post = dict(base)
+                post.update(cur)
+                post[pk] = text
+                if violations(st, post, set(cur) | {pk}):
+                    continue
+            return text
+        return None
+
+    deadline = [0.0]
+
+    def dfs(did, chosen, extra, left):
+        if time.perf_counter() > deadline[0]:
+            return None
+        if cost(chosen) > left:
+            return None
+        base = st.deployments[did]["packages"]
+        cur = planned.get(did, {})
+        post = dict(base)
+        post.update(cur)
+        post.update(chosen)
+        viol = violations(st, post, set(cur) | set(chosen))
+        if not viol:
+            return dict(chosen)
+        if extra == 0:
+            return None
+        a, b = viol[0]
+        eco = a.split("/", 1)[0]
+        opts = []
+        # fix by moving the required package b into the range a asks for
+        if b in post and b not in cur and b not in chosen:
+            rng = [r for r in reqs_of(st, a, post[a]) if r[0] == b]
+            for text in candidates(b, did):
+                if all(req_holds(eco, lo, hi, text) for _, lo, hi in rng):
+                    opts.append((b, text))
+        # or by moving a to a release whose requirement on b holds (or has none)
+        if a not in cur and a not in chosen:
+            for text in candidates(a, did):
+                rs = [r for r in reqs_of(st, a, text) if r[0] == b]
+                if all(req_holds(eco, lo, hi, post.get(b)) for _, lo, hi in rs):
+                    opts.append((a, text))
+        for pk, text in opts:
+            chosen[pk] = text
+            res = dfs(did, chosen, extra - 1, left)
+            del chosen[pk]
+            if res is not None:
+                return res
+        return None
+
+    def find_set(did, adv, pk):
+        left = slots - used[0]
+        if left <= 0:
+            return None
+        for extra in range(1, 4):
+            for text in candidates(pk, did):
+                if st.holds(adv, text):
+                    continue
+                res = dfs(did, {pk: text}, extra, left)
+                if res is not None:
+                    return res
+        return None
+
+    stamps = {}
+    while True:
+        added = True
+        while added:
+            added = False
+            for did, aid, adv, pk in order:
+                if pk in planned.get(did, ()):
+                    continue
+                st_ = (adds.get(did, 0) if has_req else 0, sadds.get(pk, 0))
+                if stamps.get((did, aid)) == st_:
+                    continue
+                text = single(did, adv, pk)
+                if text is None:
+                    stamps[(did, aid)] = st_
+                else:
+                    commit_up(did, pk, text)
+                    added = True
+        if not has_req or used[0] >= slots:
+            break
+        deadline[0] = time.perf_counter() + 0.3
+        found = None
+        for did, aid, adv, pk in order:
+            if pk in planned.get(did, ()):
+                continue
+            found = find_set(did, adv, pk)
+            if found is not None:
+                for p2, t2 in found.items():
+                    commit_up(did, p2, t2)
+                break
+            if time.perf_counter() > deadline[0]:
+                break
+        if found is None:
             break
     return ups
 
@@ -1154,27 +1414,41 @@ def g_adv(st, role, ident, params, q):
     return 200, {"advisory": st.advisories[params["advisory_id"]]}
 
 
+def parse_as_of(st, q):
+    """as_of: None when absent; else a day from min_as_of to the highest accepted day."""
+    v = q.get("as_of")
+    if v is None:
+        return None
+    if len(v) != 1 or not INT_RE.fullmatch(v[0]):
+        raise bad("as_of")
+    d = int(v[0])
+    if d > st.highest or d < st.min_as_of:
+        raise bad("as_of")
+    return d
+
+
 def g_dep(st, role, ident, params, q):
-    return 200, {"deployment": st.dep_view(params["deployment_id"])}
+    as_of = parse_as_of(st, q)
+    return 200, {"deployment": st.at(as_of).dep_view(params["deployment_id"])}
 
 
 def g_summary(st, role, ident, params, q):
-    day = st.highest
+    as_of = parse_as_of(st, q)
+    h = st.at(as_of)
+    day = st.highest if as_of is None else as_of
     n = over = expl = risk = 0
-    for key in st.exp_keys:
+    for key in h.exp_keys:
         n += 1
-        if day > st.exposures[key][1]:
+        if day > h.exposures[key][1]:
             over += 1
-        if st.advisories[key[1]]["exploited_day"] is not None:
+        ed = h.advisories[key[1]]["exploited_day"]
+        if ed is not None and ed <= day:
             expl += 1
-        risk += st.weight(key, day)
+        risk += h.weight(key, day)
     return 200, {"day": day, "open_exposures": n, "overdue": over, "exploited_open": expl, "risk": risk}
 
 
 def g_exposures(st, role, ident, params, q):
-    for k in q:
-        if k not in ("deployment_id", "limit", "after"):
-            pass  # unknown query parameters are ignored
     def one(name):
         v = q.get(name)
         if v is None:
@@ -1198,10 +1472,15 @@ def g_exposures(st, role, ident, params, q):
         raise bad("ecosystem")
     after = one("after")
     start = 0
+    parts = None
     if after is not None:
         parts = after.split("/")
         if len(parts) != 2 or not all(ID_RE.fullmatch(x) for x in parts):
             raise bad("after")
+    as_of = parse_as_of(st, q)
+    day = st.highest if as_of is None else as_of
+    st = st.at(as_of)
+    if parts is not None:
         start = bisect_right(st.exp_keys, (parts[0], parts[1]))
     if dep_id is not None:
         start = max(start, bisect_left(st.exp_keys, (dep_id, "")))
@@ -1222,7 +1501,7 @@ def g_exposures(st, role, ident, params, q):
         if len(out) == limit:
             more = True
             break
-        out.append(st.exp_view(keys[i]))
+        out.append(st.exp_view(keys[i], day))
         i += 1
     return 200, {"exposures": out, "has_more": more}
 
@@ -1241,16 +1520,17 @@ def handle_test(method, path, raw):
             raise bad("malformed JSON")
         validate_config(body)
         new = State(body)
+        new.base = copy.deepcopy(new.to_json(False))
         J.rewrite({"snapshot": new.to_json()})
         STATE = new
         return 204, None
     if path == "/_test/export" and method == "GET":
-        return 200, {"format": "exposure-state", "version": 2, "state": STATE.to_json()}
+        return 200, {"format": "exposure-state", "version": 3, "state": STATE.to_json()}
     if path == "/_test/import" and method == "POST":
         try:
             doc = json.loads(raw.decode("utf-8")) if raw else None
             if not isinstance(doc, dict) or doc.get("format") != "exposure-state" \
-                    or doc.get("version") not in (1, 2) \
+                    or doc.get("version") not in (1, 2, 3) \
                     or set(doc) != {"format", "version", "state"}:
                 raise ValueError
             # version 1 is the stage-1 service's export: every package in plain
