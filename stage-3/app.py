@@ -1294,9 +1294,11 @@ def make_plan(st, day, slots):
     def single(did, adv, pk):
         eco = adv["ecosystem"]
         left = slots - used[0]
+        sh = shared.get(pk, ())
+        if left <= 0 and (eco == "plain" or not sh):
+            return None  # no slot left and nothing to share
         base = st.deployments[did]["packages"]
         cur = planned.get(did, {})
-        sh = shared.get(pk, ())
         for text in candidates(pk, did):
             if st.holds(adv, text):
                 continue
@@ -1383,7 +1385,7 @@ def make_plan(st, day, slots):
                     added = True
         if not has_req or used[0] >= slots:
             break
-        deadline[0] = time.perf_counter() + 0.3
+        deadline[0] = time.perf_counter() + 0.1
         found = None
         for did, aid, adv, pk in order:
             if pk in planned.get(did, ()):
