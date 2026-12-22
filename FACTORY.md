@@ -11,6 +11,7 @@ passed, the band's own Reviewer rejected the build with five findings, and the r
 on a plan limit before the fix. On 22 December the band built stage 2 in a second room.
 There the supplied checks passed after five minutes, the Reviewer rejected two things, the
 Implementer fixed both, and the stage was final 15 minutes after the job.
+Stage 3 followed in a third room (see "The stage 3 run").
 Everything below is measured from the room logs, the commit history and the session logs.
 
 ## Seats
@@ -198,6 +199,47 @@ open. The Reviewer's material is in `verification/stage-2/`.
 What I did not check: whether each of the five stage 1 findings still applies to
 `stage-2/`, which started as a copy of `stage-1/`.
 
+## The stage 3 run
+
+The stage 3 job went out 16 seconds after the stage 2 final report, in a third room
+(`room-3.json`), with the same seats and mandates, the same kind of job message and a hard
+stop at 11:44. Again every seat started with an empty conversation.
+
+| Time | Event |
+|---|---|
+| 11:18:45 | Job message sent to the Coordinator, 16 seconds after the stage 2 final report |
+| 11:19:29 | Handoff in one part to both other seats: the whole specification and the numbered requirements |
+| 11:19 | First commit: `stage-3/` as a copy of stage 2 (`71be8fe`) |
+| 11:21 | The Reviewer reports that its stage 3 probes are ready |
+| 11:22 | First working revision `79868e4`: `requires` and `via`, dependency-aware plans, `as_of` history and the import of a stage 2 export |
+| 11:24 | The Reviewer's own check run on `79868e4` reports `claimed stage: 3` |
+| 11:25:52 | The Reviewer's verdict: accept `79868e4`. It commits its probes and results (`04dd3f2`) |
+| 11:26 to 11:27 | The Coordinator asks the Reviewer to time the same plan request on the stage 2 code. Stage 3 is slower: 0.89 s against 0.15 s (5 slots, full volume). The Coordinator keeps `79868e4` as the accepted fallback and asks the Implementer for a faster plan with no change in behaviour |
+| 11:28 | The Implementer commits the fix (`b5728a6`): the stage 3 rewrite had lost an early exit that stage 2 had |
+| 11:31 | The Reviewer's check run on `b5728a6` reports `claimed stage: 3`. It commits its re-check (`741fa12`) |
+| 11:32:03 | The Reviewer's verdict: accept `b5728a6`. Its plans are byte-identical to those of `79868e4` on the Reviewer's test worlds |
+| 11:32:13 | The Coordinator's final report: stage 3 is final at `b5728a6` |
+
+**Result.** Stage 3 was final 13 minutes after its job message. The first working revision
+came four minutes after the job and passed the supplied checks. The Reviewer accepted it
+after its own check run and its own probes: the example from the specification, the
+validation of `requires`, `via` and cycles, the `as_of` boundaries, the import of a stage 2
+export, a brute-force check of the plan rules, and a kill with a restart.
+
+The verdict did not end the stage. The Coordinator asked the Reviewer to time the same plan
+request on the stage 2 code. At full volume stage 3 was about six times slower (0.89 s
+against 0.15 s for 5 slots). The Coordinator kept the accepted revision as a fallback and
+asked for a faster plan with the same answers. The Implementer found the cause, an early
+exit that the stage 3 rewrite had lost, and fixed it in `b5728a6`. The Reviewer ran the
+supplied checks again, found the plans byte-identical to the first revision on its test
+worlds, measured 0.26 s for the same request and accepted the new revision. The final
+report lists no rejection for this stage.
+
+Gaps the final report leaves open: in the Reviewer's most extreme test world, with
+dependencies on every package, a plan with 1000 slots still takes about 1.8 s, over the 1 s
+limit, and the cause was not found. The search for sets of upgrades is a heuristic with a
+time budget. The Reviewer's material is in `verification/stage-3/`.
+
 ## What the runs cost
 
 The first table is the stage 1 run, measured after that run. `usage.json` now holds the
@@ -239,9 +281,9 @@ bill per token. The plan's 5-hour allowance stood at 45% used one minute before 
 and was exhausted 22 minutes after it. The Claude Code session I used to operate the run
 drew on the same allowance.
 
-The stage 2 run on 22 December: 3 sessions, 134,276 output tokens, 477,706 cache-write tokens and
-17,021,088 cache-read tokens. These are the totals in `usage.json` minus the stage 1 numbers
-above. The plan's 5-hour allowance stood at 20% used before the stage 2 job and at 36% used
+The stage 2 and stage 3 runs on 22 December: 6 sessions, 216,596 output tokens, 858,573 cache-write tokens and
+30,033,387 cache-read tokens. These are the totals in `usage.json` minus the stage 1 numbers
+above. The plan's 5-hour allowance stood at 20% used before the stage 2 job and at 40% used
 at the time of this write-up. The Claude Code session I used to operate the runs drew on the
 same allowance.
 
@@ -258,8 +300,7 @@ reset. For stage 1, this entry is what the band had committed when the limit hit
 stage 1 that passes the supplied checks and has five open findings from its own Reviewer.
 The Coordinator never declared that stage final and never sent a final report for it.
 Stage 2 was dispatched the next day in a room of its own (see "The stage 2 run").
-A stage 3 run was dispatched at 11:18 in a third room and was still going when this was
-written. Stage 4 was not started.
+Stage 3 followed in a third room. A stage 4 run was dispatched in a fourth room and was still going when this was written.
 
 **Every seat ran twice.** Band keeps one session per room for each seat. A practice room
 from earlier that morning had left one session per seat registered on the machine. As far
