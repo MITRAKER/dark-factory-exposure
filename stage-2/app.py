@@ -1,4 +1,4 @@
-"""Exposure service, stage 1. Standard library only.
+"""Exposure service, stage 2 (ecosystems, yanks, freezes, dashboard). Standard library only.
 
 Design notes (for the next developer):
 * All state lives in memory (class State) and is made durable by an append-only journal
@@ -745,6 +745,10 @@ def route(method, path):
             return ("advisory", {"feed"}, {})
         if seg[0] == "tokens" and method == "POST":
             return ("token", {"ops"}, {})
+        if seg[0] == "yanks" and method == "POST":
+            return ("yank", {"feed"}, {})
+        if seg[0] == "freezes" and method == "POST":
+            return ("freeze", {"team", "ops"}, {})
         if seg[0] == "plans" and method == "POST":
             return ("plan", {"ops"}, {})
         if seg[0] == "summary" and method == "GET":
@@ -766,6 +770,11 @@ def route(method, path):
     return None
 
 
+class RawBody:
+    def __init__(self, ctype, data):
+        self.ctype, self.data = ctype, data
+
+
 def err_body(code, message):
     return {"error": {"code": code, "message": message}}
 
@@ -775,6 +784,8 @@ def handle(method, rawpath, headers, raw):
     path = url.path
     if path == "/health" and method == "GET":
         return 200, {"status": "ok"}
+    if path == "/dashboard" and method == "GET":
+        return 200, RawBody("text/html; charset=utf-8", DASHBOARD_HTML.encode())
     if path.startswith("/_test/"):
         return handle_test(method, path, raw)
     r = route(method, path)
@@ -827,7 +838,10 @@ def handle(method, rawpath, headers, raw):
     try:
         if day < STATE.highest:
             raise ApiError(409, "stale_time", "day is older than the highest accepted day")
-        status, resp, ops = run(STATE, parsed, params, day)
+        if name == "freeze":
+            status, resp, ops = run(STATE, parsed, params, day, role, ident)
+        else:
+            status, resp, ops = run(STATE, parsed, params, day)
     except ApiError as e:
         if e.status in (404, 409):
             status, resp, ops = e.status, err_body(e.code, e.message), []
@@ -847,24 +861,72 @@ def need_day(body):
 
 
 def p_release(body):
-    check_keys(body, ["package", "version", "day"])
+    check_keys(body, ["package", "version", "day"], ["ecosystem"])
     need_day(body)
+    eco = get_eco(body)
     if not isinstance(body["package"], str) or not PKG_RE.fullmatch(body["package"]):
         raise bad("package")
-    if not valid_version(body["version"]):
+    if not valid_version(eco, body["version"]):
         raise bad("version")
     return body
 
 
 def r_release(st, b, params, day):
-    if b["version"] in st.releases.get(b["package"], {}):
+    eco = b.get("ecosystem", "plain")
+    pk = pkey(eco, b["package"])
+    if st.find_release(pk, b["version"]) is not None:
         raise ApiError(409, "already_released", "already released")
-    return 201, {"release": {"package": b["package"], "version": b["version"], "day": day}}, \
-        [("release", b["package"], b["version"], day)]
+    return 201, {"release": {"ecosystem": eco, "package": b["package"], "version": b["version"],
+                             "day": day}}, [("release", pk, b["version"], day)]
+
+
+def p_yank(body):
+    check_keys(body, ["package", "version", "day"], ["ecosystem"])
+    need_day(body)
+    eco = get_eco(body)
+    if not isinstance(body["package"], str) or not PKG_RE.fullmatch(body["package"]):
+        raise bad("package")
+    if not valid_version(eco, body["version"]):
+        raise bad("version")
+    return body
+
+
+def r_yank(st, b, params, day):
+    eco = b.get("ecosystem", "plain")
+    pk = pkey(eco, b["package"])
+    rel = st.find_release(pk, b["version"])
+    if rel is None:
+        raise ApiError(409, "unknown_release", "version not released")
+    if vk(eco, rel) in st.yanked.get(pk, ()):
+        raise ApiError(409, "already_yanked", "release already yanked")
+    return 200, {"yank": {"ecosystem": eco, "package": b["package"], "version": rel, "day": day}}, \
+        [("yank", pk, rel, day)]
+
+
+def p_freeze(body):
+    check_keys(body, ["deployment_id", "from", "until", "day"])
+    need_day(body)
+    if not isinstance(body["deployment_id"], str) or not ID_RE.fullmatch(body["deployment_id"]):
+        raise bad("deployment_id")
+    if not is_day(body["from"]) or not is_day(body["until"]):
+        raise bad("from/until")
+    if body["from"] < body["day"] or body["until"] < body["from"]:
+        raise bad("from must be at least day, until at least from")
+    return body
+
+
+def r_freeze(st, b, params, day, role=None, ident=None):
+    dep = st.deployments.get(b["deployment_id"])
+    if dep is None or (role == "team" and dep["team_id"] != ident):
+        raise ApiError(404, "not_found", "unknown deployment")
+    return 201, {"freeze": {"deployment_id": b["deployment_id"], "from": b["from"],
+                            "until": b["until"], "day": day}}, \
+        [("freeze", b["deployment_id"], b["from"], b["until"])]
 
 
 def p_advisory(body):
-    check_keys(body, ["advisory_id", "package", "ranges", "severity", "likelihood", "day"])
+    check_keys(body, ["advisory_id", "package", "ranges", "severity", "likelihood", "day"],
+               ["ecosystem"])
     need_day(body)
     validate_adv(body, body["day"])
     return body
@@ -873,7 +935,8 @@ def p_advisory(body):
 def r_advisory(st, b, params, day):
     if b["advisory_id"] in st.advisories:
         raise ApiError(409, "already_exists", "advisory exists")
-    adv = {"advisory_id": b["advisory_id"], "package": b["package"],
+    adv = {"advisory_id": b["advisory_id"], "ecosystem": b.get("ecosystem", "plain"),
+           "package": b["package"],
            "ranges": [{"introduced": r["introduced"], "fixed": r["fixed"]} for r in b["ranges"]],
            "severity": b["severity"], "likelihood": b["likelihood"],
            "published_day": day, "exploited_day": None}
@@ -903,20 +966,22 @@ def p_scan(body):
         raise bad("packages")
     seen = {}
     for x in pk:
-        check_keys(x, ["package", "version"])
+        check_keys(x, ["package", "version"], ["ecosystem"])
+        eco = get_eco(x)
         if not isinstance(x["package"], str) or not PKG_RE.fullmatch(x["package"]):
             raise bad("package")
-        if not valid_version(x["version"]):
+        if not valid_version(eco, x["version"]):
             raise bad("version")
-        if x["package"] in seen:
+        k = pkey(eco, x["package"])
+        if k in seen:
             raise bad("duplicate package")
-        seen[x["package"]] = x["version"]
+        seen[k] = x["version"]
     return seen
 
 
 def r_scan(st, pkgs, params, day):
     for p, v in pkgs.items():
-        if v not in st.releases.get(p, {}):
+        if st.find_release(p, v) is None:
             raise ApiError(409, "unknown_release", "package version not released")
     did = params["deployment_id"]
     ops = [("scan", did, pkgs, day)]
@@ -924,7 +989,8 @@ def r_scan(st, pkgs, params, day):
     d = st.deployments[did]
     view = {"deployment_id": did, "team_id": d["team_id"], "criticality": d["criticality"],
             "windows": list(d["windows"]),
-            "packages": [{"package": p, "version": pkgs[p]} for p in sorted(pkgs)],
+            "packages": [{"ecosystem": p.split("/", 1)[0], "package": p.split("/", 1)[1],
+                          "version": pkgs[p]} for p in sorted(pkgs)],
             "last_scan_day": day}
     return 200, {"deployment": view}, ops
 
@@ -1017,63 +1083,68 @@ def r_plan(st, b, params, day):
 
 
 def make_plan(st, day, slots):
-    """Choose upgrades. Rules 3 and 4 of the spec hold by construction:
-    candidates are pairs (deployment, package) with a window today, an open exposure and a
-    released newer version closing it; one upgrade per pair; take pairs until `slots` used."""
+    """The starting policy of section 14, in ecosystem terms. Walk the open exposures of
+    deployments that have a window today, are not frozen today and that some released,
+    non-yanked, newer version closes, heaviest first (ties: deployment_id, advisory_id). For an
+    exposure whose (deployment, package) has no upgrade yet, add an upgrade to the OLDEST such
+    version that fits the slots; a wren/heron/crane upgrade to a version another upgrade already
+    goes to shares that slot, a plain upgrade always takes a new one. An exposure no version
+    closes within the slots is passed over and the walk continues to the end of the list."""
     if slots == 0:
         return []
     dow = day % 7
-    # per pair: exposures on it that today's candidate upgrades might close
-    pairs = {}
+    order = []
     for key in st.exp_keys:
-        did, aid = key
+        did = key[0]
         dep = st.deployments[did]
-        if dow not in dep["windows"]:
+        if dow not in dep["windows"] or st.frozen(did, day):
             continue
+        order.append((-st.weight(key, day), did, key[1]))
+    order.sort()
+    planned = {}      # (did, pk) -> upgrade
+    shared = {}       # pk -> {version key} already taking a slot (non-plain only)
+    used = 0
+    ups = []
+    for _, did, aid in order:
         adv = st.advisories[aid]
-        pairs.setdefault((did, adv["package"]), []).append(key)
-    scored = []
-    for (did, pkg), keys in pairs.items():
-        dep = st.deployments[did]
-        cur = vt(dep["packages"][pkg])
-        newer = [v for (t, v) in st.rel_sorted.get(pkg, []) if t > cur]
-        if not newer:
+        pk = adv_pkey(adv)
+        if (did, pk) in planned:
             continue
-        best = None
-        for ver in newer:
-            closed = 0
-            for key in keys:
-                adv = st.advisories[key[1]]
-                if not st.holds(adv, ver):
-                    closed += st.weight(key, day)
-            if closed <= 0 and not any(not st.holds(st.advisories[k[1]], ver) for k in keys):
+        eco = adv["ecosystem"]
+        full = used >= slots
+        if full and eco == "plain":
+            continue
+        keys = st.rel_keys.get(pk)
+        if not keys:
+            continue
+        cur = vk(eco, st.deployments[did]["packages"][pk])
+        texts = st.rel_texts[pk]
+        yk = st.yanked.get(pk, ())
+        sh = shared.get(pk, ())
+        for i in range(bisect_right(keys, cur), len(keys)):
+            k = keys[i]
+            if k in yk or st.holds(adv, texts[i]):
                 continue
-            # penalty: advisories on this package whose ranges would newly contain ver
-            hit = 0
-            for aid in st.adv_by_pkg.get(pkg, ()):
-                if (did, aid) in st.exposures:
-                    continue
-                adv = st.advisories[aid]
-                if st.holds(adv, ver):
-                    w = dep["criticality"] * adv["severity"]
-                    if adv["exploited_day"] is not None and adv["exploited_day"] <= day:
-                        w *= 10
-                    hit += w
-            net = closed - hit
-            cand = (-net, vt(ver), ver)
-            if best is None or cand < best[0]:
-                best = (cand, ver, closed)
-        if best is None:
-            continue
-        scored.append((best[0][0], did, pkg, best[1]))
-    scored.sort(key=lambda s: (s[0], s[1], s[2]))
-    return [{"deployment_id": d, "package": p, "version": v} for (_, d, p, v) in scored[:slots]]
+            share = k in sh
+            if full and not share:
+                continue
+            up = {"deployment_id": did, "ecosystem": eco, "package": adv["package"],
+                  "version": texts[i]}
+            planned[(did, pk)] = up
+            ups.append(up)
+            if not share:
+                used += 1
+                if eco != "plain":
+                    shared.setdefault(pk, set()).add(k)
+            break
+    return ups
 
 
 WRITERS = {
     "release": (p_release, r_release), "advisory": (p_advisory, r_advisory),
     "exploited": (p_exploited, r_exploited), "scan": (p_scan, r_scan),
     "change": (p_change, r_change), "token": (p_token, r_token), "plan": (p_plan, r_plan),
+    "yank": (p_yank, r_yank), "freeze": (p_freeze, r_freeze),
 }
 
 
@@ -1122,6 +1193,9 @@ def g_exposures(st, role, ident, params, q):
         if not INT_RE.fullmatch(lim) or not 1 <= int(lim) <= 500:
             raise bad("limit")
         limit = int(lim)
+    eco = one("ecosystem")
+    if eco is not None and eco not in ECOSYSTEMS:
+        raise bad("ecosystem")
     after = one("after")
     start = 0
     if after is not None:
@@ -1140,6 +1214,9 @@ def g_exposures(st, role, ident, params, q):
         if dep_id is not None and did != dep_id:
             break
         if role == "team" and st.deployments[did]["team_id"] != ident:
+            i += 1
+            continue
+        if eco is not None and st.advisories[keys[i][1]]["ecosystem"] != eco:
             i += 1
             continue
         if len(out) == limit:
@@ -1168,14 +1245,17 @@ def handle_test(method, path, raw):
         STATE = new
         return 204, None
     if path == "/_test/export" and method == "GET":
-        return 200, {"format": "exposure-state", "version": 1, "state": STATE.to_json()}
+        return 200, {"format": "exposure-state", "version": 2, "state": STATE.to_json()}
     if path == "/_test/import" and method == "POST":
         try:
             doc = json.loads(raw.decode("utf-8")) if raw else None
             if not isinstance(doc, dict) or doc.get("format") != "exposure-state" \
-                    or doc.get("version") != 1 or set(doc) != {"format", "version", "state"}:
+                    or doc.get("version") not in (1, 2) \
+                    or set(doc) != {"format", "version", "state"}:
                 raise ValueError
-            new = State.from_json(doc["state"])
+            # version 1 is the stage-1 service's export: every package in plain
+            new = State.from_json(convert_v1(doc["state"]) if doc["version"] == 1
+                                  else doc["state"])
         except ApiError:
             raise bad("not an exported document")
         except Exception:
@@ -1185,6 +1265,89 @@ def handle_test(method, path, raw):
         return 204, None
     return 404, err_body("not_found", "no such route")
 
+
+DASHBOARD_HTML = r"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Exposure dashboard</title>
+<style>
+body{font-family:sans-serif;margin:1.5rem;color:#222}
+.row{margin:.5rem 0}.err{color:#b00020;font-weight:bold}
+.sum span{display:inline-block;margin-right:1.5rem}
+#exposures>div{padding:.2rem 0;border-bottom:1px solid #ddd}
+#exposures span{display:inline-block;min-width:8rem}
+</style></head><body>
+<h1>Exposure dashboard</h1>
+<div class="row">
+<input data-testid="dashboard-token" id="tok" type="password" placeholder="ops token" autocomplete="off">
+<button data-testid="dashboard-open" id="open" type="button">Open</button>
+<button data-testid="dashboard-refresh" id="refresh" type="button">Refresh</button>
+</div>
+<div class="row err" data-testid="dashboard-error" id="err" hidden></div>
+<div class="row"><label>Ecosystem
+<select data-testid="exposures-ecosystem" id="eco">
+<option value="">all</option><option value="plain">plain</option><option value="wren">wren</option>
+<option value="heron">heron</option><option value="crane">crane</option></select></label></div>
+<div id="fleet" hidden>
+<div class="row sum">
+<span>Day <b data-testid="summary-day" id="s-day"></b></span>
+<span>Open <b data-testid="summary-open-exposures" id="s-open"></b></span>
+<span>Overdue <b data-testid="summary-overdue" id="s-over"></b></span>
+<span>Exploited open <b data-testid="summary-exploited-open" id="s-expl"></b></span>
+<span>Risk <b data-testid="summary-risk" id="s-risk"></b></span>
+</div>
+<div data-testid="exposures" id="exposures"></div>
+</div>
+<script>
+(function(){
+var $=function(i){return document.getElementById(i)};
+var seq=0, opened=false;
+function hideFleet(){$("fleet").hidden=true;$("exposures").textContent="";}
+function fail(msg){opened=false;hideFleet();var e=$("err");e.textContent=msg;e.hidden=false;}
+function get(path,tok){
+  return fetch(path,{headers:{"Authorization":"Bearer "+tok},cache:"no-store"}).then(function(r){
+    return r.json().catch(function(){return {}}).then(function(b){return {ok:r.ok,status:r.status,body:b};});
+  });
+}
+function cell(tid,text){var s=document.createElement("span");s.setAttribute("data-testid",tid);s.textContent=text;return s;}
+function render(sum,exps){
+  $("s-day").textContent=String(sum.day);
+  $("s-open").textContent=String(sum.open_exposures);
+  $("s-over").textContent=String(sum.overdue);
+  $("s-expl").textContent=String(sum.exploited_open);
+  $("s-risk").textContent=String(sum.risk);
+  var box=$("exposures");box.textContent="";
+  exps.slice(0,50).forEach(function(x){
+    var id=x.deployment_id+"/"+x.advisory_id;
+    var row=document.createElement("div");row.setAttribute("data-testid","exposure-"+id);
+    row.appendChild(cell("exposure-"+id+"-package",x.ecosystem+" "+x.package));
+    row.appendChild(cell("exposure-"+id+"-version",x.version));
+    row.appendChild(cell("exposure-"+id+"-due",String(x.fix_by)));
+    row.appendChild(cell("exposure-"+id+"-state",x.exploited?"exploited":(x.overdue?"overdue":"open")));
+    box.appendChild(row);
+  });
+  $("err").hidden=true;$("err").textContent="";
+  $("fleet").hidden=false;opened=true;
+}
+function load(){
+  var my=++seq, tok=$("tok").value, eco=$("eco").value;
+  var q="/exposures?limit=50"+(eco?"&ecosystem="+encodeURIComponent(eco):"");
+  Promise.all([get("/summary",tok),get(q,tok)]).then(function(rs){
+    if(my!==seq)return;
+    var s=rs[0],e=rs[1];
+    if(!s.ok||!e.ok){
+      var b=(!s.ok?s:e);
+      fail((b.body&&b.body.error&&b.body.error.message)||("request failed ("+b.status+")"));
+      return;
+    }
+    render(s.body,e.body.exposures);
+  },function(){if(my===seq)fail("could not reach the service");});
+}
+$("open").addEventListener("click",load);
+$("refresh").addEventListener("click",load);
+$("eco").addEventListener("change",function(){if(opened)load();});
+$("tok").addEventListener("keydown",function(ev){if(ev.key==="Enter")load();});
+})();
+</script></body></html>
+"""
 
 # ---------------------------------------------------------------- HTTP
 
@@ -1209,10 +1372,14 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:  # never leak a crash as a hung connection
             sys.stderr.write("internal error: %r\n" % (e,))
             status, body = 500, err_body("internal_error", "internal error")
-        data = b"" if body is None else json.dumps(body, separators=(",", ":")).encode()
+        ctype = "application/json"
+        if isinstance(body, RawBody):
+            ctype, data = body.ctype, body.data
+        else:
+            data = b"" if body is None else json.dumps(body, separators=(",", ":")).encode()
         self.send_response(status)
         if body is not None:
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         if data:
