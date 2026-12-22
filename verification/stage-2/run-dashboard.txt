@@ -1,0 +1,43 @@
+summary {'day': 40, 'open_exposures': 64, 'overdue': 31, 'exploited_open': 1, 'risk': 78180}
+exposures total 64
+ok   dashboard 200 no token
+ok   no external http(s) URLs in HTML source
+ok   present dashboard-token
+ok   present dashboard-open
+ok   present dashboard-refresh
+ok   present exposures-ecosystem
+ok   before open: no summary visible
+ok   before open: no exposure row visible
+ok   before open: no error visible
+ok   wrong token: error visible w/ message
+ok   wrong token: no fleet
+ok   wrong token: no rows visible
+ok   team token: error visible
+ok   team token: no fleet
+ok   ops: error not visible
+ok   summary-day shows 40
+ok   summary-open-exposures shows 64
+ok   summary-overdue shows 31
+ok   summary-exploited-open shows 1
+ok   summary-risk shows 78180
+ok   exposures container children == 50 rows
+ok   rows in /exposures order (first 50)
+ok   row fields all match
+states seen {'overdue', 'open', 'exploited'}
+ok   select option values
+ok   filter 'heron' rows
+ok   filter 'crane' rows
+ok   filter 'plain' rows
+ok   filter 'wren' rows
+ok   filter '' rows
+ok   refresh keeps filter
+ok   refresh updated: crane exposures
+ok   refresh updated summary
+ok   token kept in input
+ok   no error after refresh
+ok   bad after good: error visible
+ok   bad after good: fleet hidden
+ok   empty token: error visible
+ok   no request to any other host
+requests: ['/dashboard', '/exposures?limit=50', '/exposures?limit=50&ecosystem=crane', '/exposures?limit=50&ecosystem=heron', '/exposures?limit=50&ecosystem=plain', '/exposures?limit=50&ecosystem=wren', '/summary']
+FAILS []

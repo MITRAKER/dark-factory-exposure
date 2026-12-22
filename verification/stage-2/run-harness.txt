@@ -1,0 +1,13 @@
+building /home/builder/work/band-work/result/stage-2 ...
+  stage 1: pass  (log: /home/builder/work/band-work/checks/rev-s2-a/stage-1.log)
+building upgrade source /home/builder/work/band-work/result/stage-1 ...
+  stage 2: pass  (log: /home/builder/work/band-work/checks/rev-s2-a/stage-2.log)
+  stage 3: fail  (log: /home/builder/work/band-work/checks/rev-s2-a/stage-3.log)
+highest contiguous stage: 2
+claimed stage: 2 on the shipped checks
+report: /home/builder/work/band-work/checks/rev-s2-a/report.json
+NOTE: this run only includes a portion of the full tests that are applied before judging; this is meant to provide directional feedback, and ultimately you may not pass the stage with the full set of tests.
+
+real	0m18.490s
+user	0m5.956s
+sys	0m1.383s

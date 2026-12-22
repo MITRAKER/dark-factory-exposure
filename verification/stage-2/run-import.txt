@@ -1,0 +1,23 @@
+stage-1 plan [{'deployment_id': 'd3', 'package': 'libz', 'version': '1.2.0'}]
+ok   stage-1 export 200
+ok   import stage-1 export 204
+ok   summary same
+ok   exposures same + plain ecosystem
+ok   deployment same + plain
+ok   advisory same + plain
+ok   all 17 completed responses replay exactly
+ok   fresh key dup release 409 already_released
+ok   same key diff body 409 reuse
+ok   new t2 token works
+ok   old t2 token 401
+ok   plan day 5 already_planned
+ok   stale (day 4 < 5)
+ok   plan day 6 ok
+plan6 {'plan': {'day': 6, 'slots': 10, 'upgrades': [{'deployment_id': 'd4', 'ecosystem': 'plain', 'package': 'libq', 'version': '1.5.0'}]}}
+ok   plan 6 upgrades carry ecosystem plain
+ok   new wren release after import
+ok   scan mixed after import
+ok   fix_by preserved (opened 2 + 7)
+ok   garbage import 422
+ok   state intact after bad import
+FAILS []

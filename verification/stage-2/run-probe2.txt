@@ -1,0 +1,789 @@
+=== section eco
+ok   rel wren 201
+ok   rel record
+ok   rel default plain 201
+ok   rel default record
+ok   explicit plain dup 409
+ok   rel bad eco 'pip' 422
+ok   adv bad eco 'pip' 422
+ok   scan bad eco 'pip' 422
+ok   rel bad eco 'Wren' 422
+ok   adv bad eco 'Wren' 422
+ok   scan bad eco 'Wren' 422
+ok   rel bad eco '' 422
+ok   adv bad eco '' 422
+ok   scan bad eco '' 422
+ok   rel bad eco None 422
+ok   adv bad eco None 422
+ok   scan bad eco None 422
+ok   rel bad eco 1 422
+ok   adv bad eco 1 422
+ok   scan bad eco 1 422
+ok   rel bad eco ['wren'] 422
+ok   adv bad eco ['wren'] 422
+ok   scan bad eco ['wren'] 422
+ok   rel bad eco 'plain ' 422
+ok   adv bad eco 'plain ' 422
+ok   scan bad eco 'plain ' 422
+ok   adv wren
+ok   adv record
+ok   get adv has eco
+ok   adv default plain
+ok   rel crane mmm
+ok   rel heron b
+ok   rel wren aaa
+ok   rel plain zzz
+ok   rel plain aaa
+ok   scan 200
+ok   packages sorted eco,name
+ok   get deployment same
+ok   scan dup (default plain + explicit plain) 422
+ok   scan same name diff eco ok
+ok   scan unreleased in eco 409
+ok   scan pkg extra field 422
+ok   exposure only for wren libz (A1 wren), plain A0
+ok   exposure shape keys
+ok   wren-only exposure (A1)
+ok   filter wren
+ok   plain and wren both exposed
+ok   filter plain
+ok   filter crane empty
+ok   filter bad pip 422
+ok   filter bad Wren 422
+ok   filter bad wren,plain 422
+ok   filter bad %20 422
+info: ecosystem= (empty) -> 422
+ok   filter+page
+ok   team view has eco
+=== section valid
+ok   refparser valid plain '0.0.0'
+ok   refparser valid plain '1.2.3'
+ok   refparser valid plain '999999999.0.0'
+ok   refparser invalid plain '1.2'
+ok   refparser invalid plain '1.2.3.4'
+ok   refparser invalid plain '01.2.3'
+ok   refparser invalid plain '1.2.3-rc1'
+ok   refparser invalid plain 'v1.2.3'
+ok   refparser invalid plain '1000000000.0.0'
+ok   refparser invalid plain ''
+ok   refparser invalid plain '1.2.-3'
+ok   refparser invalid plain '1.2.3 '
+ok   refparser invalid plain '1.2.3+b'
+ok   release valid plain '0.0.0'
+ok   record keeps text plain '0.0.0'
+ok   release valid plain '1.2.3'
+ok   record keeps text plain '1.2.3'
+ok   release valid plain '999999999.0.0'
+ok   record keeps text plain '999999999.0.0'
+ok   release invalid plain '1.2'
+ok   release invalid plain '1.2.3.4'
+ok   release invalid plain '01.2.3'
+ok   release invalid plain '1.2.3-rc1'
+ok   release invalid plain 'v1.2.3'
+ok   release invalid plain '1000000000.0.0'
+ok   release invalid plain ''
+ok   release invalid plain '1.2.-3'
+ok   release invalid plain '1.2.3 '
+ok   release invalid plain '1.2.3+b'
+ok   adv valid bound plain
+ok   adv invalid bound plain
+ok   scan valid plain
+ok   scan invalid ver plain -> 422
+ok   refparser valid wren '1.4.0'
+ok   refparser valid wren '1.4.0-rc.2'
+ok   refparser valid wren '1.4.0+exp.7'
+ok   refparser valid wren '1.4.0-rc.2+exp.7'
+ok   refparser valid wren '1.0.0-0'
+ok   refparser valid wren '1.0.0-a-b.c'
+ok   refparser valid wren '1.0.0-alpha.1'
+ok   refparser valid wren '1.0.0+001'
+ok   refparser valid wren '1.0.0-0a'
+ok   refparser valid wren '1.0.0-1-1'
+ok   refparser valid wren '1.0.0-A.Z'
+ok   refparser valid wren '999999999.999999999.999999999'
+ok   refparser invalid wren '1.4'
+ok   refparser invalid wren '1.4.0-'
+ok   refparser invalid wren '1.4.0+'
+ok   refparser invalid wren '1.4.0-rc..1'
+ok   refparser invalid wren '1.4.0-01'
+ok   refparser invalid wren '1.4.0-rc.01'
+ok   refparser invalid wren '1.4.0-rc_1'
+ok   refparser invalid wren '01.4.0'
+ok   refparser invalid wren '1.4.0-rc.2+'
+ok   refparser invalid wren '1.4.0+exp..7'
+ok   refparser invalid wren '1.4.0-rc.2+exp.7+x'
+ok   refparser invalid wren '1.4.0-1234567890'
+ok   refparser invalid wren '1.4.0.1'
+ok   refparser invalid wren '1.4.0-rc 1'
+ok   refparser invalid wren 'v1.4.0'
+ok   release valid wren '1.4.0'
+ok   record keeps text wren '1.4.0'
+ok   release valid wren '1.4.0-rc.2'
+ok   record keeps text wren '1.4.0-rc.2'
+ok   release valid wren '1.4.0+exp.7'
+ok   record keeps text wren '1.4.0+exp.7'
+ok   release valid wren '1.4.0-rc.2+exp.7'
+ok   record keeps text wren '1.4.0-rc.2+exp.7'
+ok   release valid wren '1.0.0-0'
+ok   record keeps text wren '1.0.0-0'
+ok   release valid wren '1.0.0-a-b.c'
+ok   record keeps text wren '1.0.0-a-b.c'
+ok   release valid wren '1.0.0-alpha.1'
+ok   record keeps text wren '1.0.0-alpha.1'
+ok   release valid wren '1.0.0+001'
+ok   record keeps text wren '1.0.0+001'
+ok   release valid wren '1.0.0-0a'
+ok   record keeps text wren '1.0.0-0a'
+ok   release valid wren '1.0.0-1-1'
+ok   record keeps text wren '1.0.0-1-1'
+ok   release valid wren '1.0.0-A.Z'
+ok   record keeps text wren '1.0.0-A.Z'
+ok   release valid wren '999999999.999999999.999999999'
+ok   record keeps text wren '999999999.999999999.999999999'
+ok   release invalid wren '1.4'
+ok   release invalid wren '1.4.0-'
+ok   release invalid wren '1.4.0+'
+ok   release invalid wren '1.4.0-rc..1'
+ok   release invalid wren '1.4.0-01'
+ok   release invalid wren '1.4.0-rc.01'
+ok   release invalid wren '1.4.0-rc_1'
+ok   release invalid wren '01.4.0'
+ok   release invalid wren '1.4.0-rc.2+'
+ok   release invalid wren '1.4.0+exp..7'
+ok   release invalid wren '1.4.0-rc.2+exp.7+x'
+ok   release invalid wren '1.4.0-1234567890'
+ok   release invalid wren '1.4.0.1'
+ok   release invalid wren '1.4.0-rc 1'
+ok   release invalid wren 'v1.4.0'
+ok   adv valid bound wren
+ok   adv invalid bound wren
+ok   scan valid wren
+ok   scan invalid ver wren -> 422
+ok   refparser valid heron '2.0'
+ok   refparser valid heron '1.4.2'
+ok   refparser valid heron '1!0.3'
+ok   refparser valid heron '2.0rc1'
+ok   refparser valid heron '2.0.post3'
+ok   refparser valid heron '3.1.dev0'
+ok   refparser valid heron '1'
+ok   refparser valid heron '0'
+ok   refparser valid heron '1.2.3.4.5'
+ok   refparser valid heron '2.0a0'
+ok   refparser valid heron '2.0b10'
+ok   refparser valid heron '0!1'
+ok   refparser valid heron '2.0.0.0.0.dev0'
+ok   refparser invalid heron '1.2.3.4.5.6'
+ok   refparser invalid heron '!1'
+ok   refparser invalid heron '1!'
+ok   refparser invalid heron '1.'
+ok   refparser invalid heron '1..2'
+ok   refparser invalid heron '.1'
+ok   refparser invalid heron '2.0.rc1'
+ok   refparser invalid heron '2.0c1'
+ok   refparser invalid heron '2.0post3'
+ok   refparser invalid heron '2.0.a1'
+ok   refparser invalid heron '2.0rc'
+ok   refparser invalid heron '2.0.post'
+ok   refparser invalid heron '2.0rc1.dev0'
+ok   refparser invalid heron '01.0'
+ok   refparser invalid heron '2.0rc01'
+ok   refparser invalid heron '1!2!3'
+ok   refparser invalid heron '2.0-1'
+ok   refparser invalid heron '2.0.dev'
+ok   refparser invalid heron 'v2.0'
+ok   refparser invalid heron '1.0+local'
+ok   refparser invalid heron '2.0rc1.post1'
+ok   refparser invalid heron ''
+ok   refparser invalid heron '1.2.3.4.5.6.7'
+ok   refparser invalid heron '00!1'
+ok   release valid heron '2.0'
+ok   record keeps text heron '2.0'
+ok   release valid heron '1.4.2'
+ok   record keeps text heron '1.4.2'
+ok   release valid heron '1!0.3'
+ok   record keeps text heron '1!0.3'
+ok   release valid heron '2.0rc1'
+ok   record keeps text heron '2.0rc1'
+ok   release valid heron '2.0.post3'
+ok   record keeps text heron '2.0.post3'
+ok   release valid heron '3.1.dev0'
+ok   record keeps text heron '3.1.dev0'
+ok   release valid heron '1'
+ok   record keeps text heron '1'
+ok   release valid heron '0'
+ok   record keeps text heron '0'
+ok   release valid heron '1.2.3.4.5'
+ok   record keeps text heron '1.2.3.4.5'
+ok   release valid heron '2.0a0'
+ok   record keeps text heron '2.0a0'
+ok   release valid heron '2.0b10'
+ok   record keeps text heron '2.0b10'
+ok   release valid heron '0!1'
+ok   record keeps text heron '0!1'
+ok   release valid heron '2.0.0.0.0.dev0'
+ok   record keeps text heron '2.0.0.0.0.dev0'
+ok   release invalid heron '1.2.3.4.5.6'
+ok   release invalid heron '!1'
+ok   release invalid heron '1!'
+ok   release invalid heron '1.'
+ok   release invalid heron '1..2'
+ok   release invalid heron '.1'
+ok   release invalid heron '2.0.rc1'
+ok   release invalid heron '2.0c1'
+ok   release invalid heron '2.0post3'
+ok   release invalid heron '2.0.a1'
+ok   release invalid heron '2.0rc'
+ok   release invalid heron '2.0.post'
+ok   release invalid heron '2.0rc1.dev0'
+ok   release invalid heron '01.0'
+ok   release invalid heron '2.0rc01'
+ok   release invalid heron '1!2!3'
+ok   release invalid heron '2.0-1'
+ok   release invalid heron '2.0.dev'
+ok   release invalid heron 'v2.0'
+ok   release invalid heron '1.0+local'
+ok   release invalid heron '2.0rc1.post1'
+ok   release invalid heron ''
+ok   release invalid heron '1.2.3.4.5.6.7'
+ok   release invalid heron '00!1'
+ok   adv valid bound heron
+ok   adv invalid bound heron
+ok   scan valid heron
+ok   scan invalid ver heron -> 422
+ok   refparser valid crane '1.2'
+ok   refparser valid crane '1.2-3'
+ok   refparser valid crane '2:0.9~rc1-1'
+ok   refparser valid crane '1.10+dfsg.1'
+ok   refparser valid crane '0:1'
+ok   refparser valid crane '1~'
+ok   refparser valid crane '1.2-3~a'
+ok   refparser valid crane '001'
+ok   refparser valid crane '1.0-0'
+ok   refparser valid crane '1a'
+ok   refparser valid crane '1.2.3-4.5'
+ok   refparser valid crane '1+'
+ok   refparser valid crane '000000001'
+ok   refparser valid crane '123456789'
+ok   refparser valid crane '1.0-a'
+ok   refparser valid crane '1.0-~'
+ok   refparser valid crane '1.0-+'
+ok   refparser invalid crane 'a1'
+ok   refparser invalid crane '1.0-'
+ok   refparser invalid crane '-1'
+ok   refparser invalid crane '1:'
+ok   refparser invalid crane '01:2'
+ok   refparser invalid crane ':1'
+ok   refparser invalid crane '1.2-3-4'
+ok   refparser invalid crane '1.2_3'
+ok   refparser invalid crane '1234567890'
+ok   refparser invalid crane '1.2-1234567890'
+ok   refparser invalid crane '1:2:3'
+ok   refparser invalid crane '1 .2'
+ok   refparser invalid crane '~1'
+ok   refparser invalid crane '1.0:2'
+ok   refparser invalid crane '1.2.3 '
+ok   refparser invalid crane ''
+ok   refparser invalid crane '1.0-1:2'
+ok   release valid crane '1.2'
+ok   record keeps text crane '1.2'
+ok   release valid crane '1.2-3'
+ok   record keeps text crane '1.2-3'
+ok   release valid crane '2:0.9~rc1-1'
+ok   record keeps text crane '2:0.9~rc1-1'
+ok   release valid crane '1.10+dfsg.1'
+ok   record keeps text crane '1.10+dfsg.1'
+ok   release valid crane '0:1'
+ok   record keeps text crane '0:1'
+ok   release valid crane '1~'
+ok   record keeps text crane '1~'
+ok   release valid crane '1.2-3~a'
+ok   record keeps text crane '1.2-3~a'
+ok   release valid crane '001'
+ok   record keeps text crane '001'
+ok   release valid crane '1.0-0'
+ok   record keeps text crane '1.0-0'
+ok   release valid crane '1a'
+ok   record keeps text crane '1a'
+ok   release valid crane '1.2.3-4.5'
+ok   record keeps text crane '1.2.3-4.5'
+ok   release valid crane '1+'
+ok   record keeps text crane '1+'
+ok   release valid crane '000000001'
+ok   record keeps text crane '000000001'
+ok   release valid crane '123456789'
+ok   record keeps text crane '123456789'
+ok   release valid crane '1.0-a'
+ok   record keeps text crane '1.0-a'
+ok   release valid crane '1.0-~'
+ok   record keeps text crane '1.0-~'
+ok   release valid crane '1.0-+'
+ok   record keeps text crane '1.0-+'
+ok   release invalid crane 'a1'
+ok   release invalid crane '1.0-'
+ok   release invalid crane '-1'
+ok   release invalid crane '1:'
+ok   release invalid crane '01:2'
+ok   release invalid crane ':1'
+ok   release invalid crane '1.2-3-4'
+ok   release invalid crane '1.2_3'
+ok   release invalid crane '1234567890'
+ok   release invalid crane '1.2-1234567890'
+ok   release invalid crane '1:2:3'
+ok   release invalid crane '1 .2'
+ok   release invalid crane '~1'
+ok   release invalid crane '1.0:2'
+ok   release invalid crane '1.2.3 '
+ok   release invalid crane ''
+ok   release invalid crane '1.0-1:2'
+ok   adv valid bound crane
+ok   adv invalid bound crane
+ok   scan valid crane
+ok   scan invalid ver crane -> 422
+ok   crane 64 ok
+ok   crane 65 bad
+ok   wren 64 ok
+ok   wren 65 bad
+ok   heron 65 bad (1+ many zeros ... 5 comps max) skip
+ok   plain version in wren syntax rejected for plain
+ok   wren bound in heron adv rejected
+ok   heron short bound in wren adv rejected
+ok   plain two-part bound rejected
+ok   introduced == fixed (equivalent text) 422
+ok   wren builds equal -> 422
+ok   crane intro==fixed 422
+ok   introduced newer 422
+ok   wren rc<final ok
+ok   epoch bound inverted 422
+ok   null-null range ok
+=== section order
+ok   rel plain 0.0.0
+ok   rel plain 0.0.1
+ok   rel plain 0.1.0
+ok   rel plain 1.0.0
+ok   rel plain 1.9.0
+ok   rel plain 1.10.0
+ok   rel plain 2.0.0
+ok   rel plain 10.0.0
+ok   rel plain 999999999.0.0
+ok   adv lt 0.0.0
+ok   adv ge 0.0.0
+ok   adv lt 0.0.1
+ok   adv ge 0.0.1
+ok   adv lt 0.1.0
+ok   adv ge 0.1.0
+ok   adv lt 1.0.0
+ok   adv ge 1.0.0
+ok   adv lt 1.9.0
+ok   adv ge 1.9.0
+ok   adv lt 1.10.0
+ok   adv ge 1.10.0
+ok   adv lt 2.0.0
+ok   adv ge 2.0.0
+ok   adv lt 10.0.0
+ok   adv ge 10.0.0
+ok   adv lt 999999999.0.0
+ok   adv ge 999999999.0.0
+ok   adv lt 1.5.0
+ok   adv ge 1.5.0
+ok   adv lt 3.0.0
+ok   adv ge 3.0.0
+ok   order differential plain (9 versions x 11 bounds)
+ok   rel wren 0.9.0
+ok   rel wren 1.0.0-0
+ok   rel wren 1.0.0-1
+ok   rel wren 1.0.0-2
+ok   rel wren 1.0.0-10
+ok   rel wren 1.0.0-A
+ok   rel wren 1.0.0-a
+ok   rel wren 1.0.0-a-b
+ok   rel wren 1.0.0-alpha
+ok   rel wren 1.0.0-alpha.1
+ok   rel wren 1.0.0-alpha.2
+ok   rel wren 1.0.0-alpha.beta
+ok   rel wren 1.0.0-beta
+ok   rel wren 1.0.0-beta.2
+ok   rel wren 1.0.0-beta.11
+ok   rel wren 1.0.0-rc.1
+ok   rel wren 1.0.0
+ok   rel wren 1.0.1
+ok   rel wren 1.1.0-rc.1
+ok   rel wren 1.1.0
+ok   rel wren 1.10.0
+ok   rel wren 2.0.0
+ok   adv lt 0.9.0
+ok   adv ge 0.9.0
+ok   adv lt 1.0.0-0
+ok   adv ge 1.0.0-0
+ok   adv lt 1.0.0-1
+ok   adv ge 1.0.0-1
+ok   adv lt 1.0.0-2
+ok   adv ge 1.0.0-2
+ok   adv lt 1.0.0-10
+ok   adv ge 1.0.0-10
+ok   adv lt 1.0.0-A
+ok   adv ge 1.0.0-A
+ok   adv lt 1.0.0-a
+ok   adv ge 1.0.0-a
+ok   adv lt 1.0.0-a-b
+ok   adv ge 1.0.0-a-b
+ok   adv lt 1.0.0-alpha
+ok   adv ge 1.0.0-alpha
+ok   adv lt 1.0.0-alpha.1
+ok   adv ge 1.0.0-alpha.1
+ok   adv lt 1.0.0-alpha.2
+ok   adv ge 1.0.0-alpha.2
+ok   adv lt 1.0.0-alpha.beta
+ok   adv ge 1.0.0-alpha.beta
+ok   adv lt 1.0.0-beta
+ok   adv ge 1.0.0-beta
+ok   adv lt 1.0.0-beta.2
+ok   adv ge 1.0.0-beta.2
+ok   adv lt 1.0.0-beta.11
+ok   adv ge 1.0.0-beta.11
+ok   adv lt 1.0.0-rc.1
+ok   adv ge 1.0.0-rc.1
+ok   adv lt 1.0.0
+ok   adv ge 1.0.0
+ok   adv lt 1.0.1
+ok   adv ge 1.0.1
+ok   adv lt 1.1.0-rc.1
+ok   adv ge 1.1.0-rc.1
+ok   adv lt 1.1.0
+ok   adv ge 1.1.0
+ok   adv lt 1.10.0
+ok   adv ge 1.10.0
+ok   adv lt 2.0.0
+ok   adv ge 2.0.0
+ok   adv lt 1.0.0+x
+ok   adv ge 1.0.0+x
+ok   adv lt 1.0.0-rc.1+y
+ok   adv ge 1.0.0-rc.1+y
+ok   adv lt 0.0.0
+ok   adv ge 0.0.0
+ok   adv lt 1.0.0-rc
+ok   adv ge 1.0.0-rc
+ok   adv lt 1.0.0-alpha.1.1
+ok   adv ge 1.0.0-alpha.1.1
+ok   adv lt 1.0.0-alpha.1+z
+ok   adv ge 1.0.0-alpha.1+z
+ok   adv lt 3.0.0
+ok   adv ge 3.0.0
+ok   adv lt 1.0.0-9
+ok   adv ge 1.0.0-9
+ok   order differential wren (22 versions x 30 bounds)
+ok   rel heron 0.5
+ok   rel heron 1
+ok   rel heron 1.0.dev0
+ok   rel heron 1.0.dev1
+ok   rel heron 1.0a0
+ok   rel heron 1.0a1
+ok   rel heron 1.0b0
+ok   rel heron 1.0rc0
+ok   rel heron 1.0rc1
+ok   rel heron 1.0.0.1
+ok   rel heron 1.0.post0
+ok   rel heron 1.0.post1
+ok   rel heron 1.0.1.dev0
+ok   rel heron 1.0.1
+ok   rel heron 1.1
+ok   rel heron 1.10
+ok   rel heron 2.0
+ok   rel heron 2.0.1
+ok   rel heron 9.0
+ok   rel heron 1!0.1
+ok   rel heron 1!0.1.1
+ok   rel heron 2!0
+ok   adv lt 0.5
+ok   adv ge 0.5
+ok   adv lt 1
+ok   adv ge 1
+ok   adv lt 1.0.dev0
+ok   adv ge 1.0.dev0
+ok   adv lt 1.0.dev1
+ok   adv ge 1.0.dev1
+ok   adv lt 1.0a0
+ok   adv ge 1.0a0
+ok   adv lt 1.0a1
+ok   adv ge 1.0a1
+ok   adv lt 1.0b0
+ok   adv ge 1.0b0
+ok   adv lt 1.0rc0
+ok   adv ge 1.0rc0
+ok   adv lt 1.0rc1
+ok   adv ge 1.0rc1
+ok   adv lt 1.0.0.1
+ok   adv ge 1.0.0.1
+ok   adv lt 1.0.post0
+ok   adv ge 1.0.post0
+ok   adv lt 1.0.post1
+ok   adv ge 1.0.post1
+ok   adv lt 1.0.1.dev0
+ok   adv ge 1.0.1.dev0
+ok   adv lt 1.0.1
+ok   adv ge 1.0.1
+ok   adv lt 1.1
+ok   adv ge 1.1
+ok   adv lt 1.10
+ok   adv ge 1.10
+ok   adv lt 2.0
+ok   adv ge 2.0
+ok   adv lt 2.0.1
+ok   adv ge 2.0.1
+ok   adv lt 9.0
+ok   adv ge 9.0
+ok   adv lt 1!0.1
+ok   adv ge 1!0.1
+ok   adv lt 1!0.1.1
+ok   adv ge 1!0.1.1
+ok   adv lt 2!0
+ok   adv ge 2!0
+ok   adv lt 2.0.0
+ok   adv ge 2.0.0
+ok   adv lt 1.0.0
+ok   adv ge 1.0.0
+ok   adv lt 0!2.0
+ok   adv ge 0!2.0
+ok   adv lt 1.0.0.0.0
+ok   adv ge 1.0.0.0.0
+ok   adv lt 1.0.0.dev0
+ok   adv ge 1.0.0.dev0
+ok   adv lt 0
+ok   adv ge 0
+ok   adv lt 3
+ok   adv ge 3
+ok   adv lt 1.0.0rc1
+ok   adv ge 1.0.0rc1
+ok   order differential heron (22 versions x 30 bounds)
+ok   rel crane 0.9
+ok   rel crane 1.0~~
+ok   rel crane 1.0~
+ok   rel crane 1.0~rc1
+ok   rel crane 1.0~rc1-1
+ok   rel crane 1.0
+ok   rel crane 1.0-1
+ok   rel crane 1.0-2
+ok   rel crane 1.0-10
+ok   rel crane 1.0a
+ok   rel crane 1.0b
+ok   rel crane 1.0+dfsg
+ok   rel crane 1.0.
+ok   rel crane 1.0.1
+ok   rel crane 1.0+x
+ok   rel crane 1.1
+ok   rel crane 1.9
+ok   rel crane 1.10
+ok   rel crane 2.0
+ok   rel crane 1:0.1
+ok   rel crane 1:0.2~a
+ok   rel crane 2:0
+ok   adv lt 0.9
+ok   adv ge 0.9
+ok   adv lt 1.0~~
+ok   adv ge 1.0~~
+ok   adv lt 1.0~
+ok   adv ge 1.0~
+ok   adv lt 1.0~rc1
+ok   adv ge 1.0~rc1
+ok   adv lt 1.0~rc1-1
+ok   adv ge 1.0~rc1-1
+ok   adv lt 1.0
+ok   adv ge 1.0
+ok   adv lt 1.0-1
+ok   adv ge 1.0-1
+ok   adv lt 1.0-2
+ok   adv ge 1.0-2
+ok   adv lt 1.0-10
+ok   adv ge 1.0-10
+ok   adv lt 1.0a
+ok   adv ge 1.0a
+ok   adv lt 1.0b
+ok   adv ge 1.0b
+ok   adv lt 1.0+dfsg
+ok   adv ge 1.0+dfsg
+ok   adv lt 1.0.
+ok   adv ge 1.0.
+ok   adv lt 1.0.1
+ok   adv ge 1.0.1
+ok   adv lt 1.0+x
+ok   adv ge 1.0+x
+ok   adv lt 1.1
+ok   adv ge 1.1
+ok   adv lt 1.9
+ok   adv ge 1.9
+ok   adv lt 1.10
+ok   adv ge 1.10
+ok   adv lt 2.0
+ok   adv ge 2.0
+ok   adv lt 1:0.1
+ok   adv ge 1:0.1
+ok   adv lt 1:0.2~a
+ok   adv ge 1:0.2~a
+ok   adv lt 2:0
+ok   adv ge 2:0
+ok   adv lt 1.0-0
+ok   adv ge 1.0-0
+ok   adv lt 1.00
+ok   adv ge 1.00
+ok   adv lt 0:1.0
+ok   adv ge 0:1.0
+ok   adv lt 1.0-01
+ok   adv ge 1.0-01
+ok   adv lt 001.0
+ok   adv ge 001.0
+ok   adv lt 1.0~rc1-0
+ok   adv ge 1.0~rc1-0
+ok   adv lt 1.0-1~
+ok   adv ge 1.0-1~
+ok   adv lt 1.0a-0
+ok   adv ge 1.0a-0
+ok   adv lt 3
+ok   adv ge 3
+ok   adv lt 1.0+dfsg-0
+ok   adv ge 1.0+dfsg-0
+ok   adv lt 1.0..
+ok   adv ge 1.0..
+ok   adv lt 1.0.0
+ok   adv ge 1.0.0
+ok   order differential crane (22 versions x 34 bounds)
+=== section same
+ok   rel heron 2.0
+ok   equivalent re-release heron 2.0/2.0.0 409
+ok   scan equivalent text ok heron
+ok   deployment keeps scan text
+ok   equiv fixed -> not exposed heron
+ok   rel heron 1!1
+ok   equivalent re-release heron 1!1/1!1.0.0 409
+ok   scan equivalent text ok heron
+ok   deployment keeps scan text
+ok   equiv fixed -> not exposed heron
+ok   rel wren 1.0.0+a
+ok   equivalent re-release wren 1.0.0+a/1.0.0+b 409
+ok   scan equivalent text ok wren
+ok   deployment keeps scan text
+ok   equiv fixed -> not exposed wren
+ok   rel wren 1.0.0
+ok   equivalent re-release wren 1.0.0/1.0.0+x 409
+ok   scan equivalent text ok wren
+ok   deployment keeps scan text
+ok   equiv fixed -> not exposed wren
+ok   rel crane 1.0
+ok   equivalent re-release crane 1.0/1.0-0 409
+ok   scan equivalent text ok crane
+ok   deployment keeps scan text
+ok   equiv fixed -> not exposed crane
+ok   rel crane 1.0-1
+ok   equivalent re-release crane 1.0-1/0:1.00-001 409
+ok   scan equivalent text ok crane
+ok   deployment keeps scan text
+ok   equiv fixed -> not exposed crane
+ok   rel crane 1.2
+ok   equivalent re-release crane 1.2/1.02 409
+ok   scan equivalent text ok crane
+ok   deployment keeps scan text
+ok   equiv fixed -> not exposed crane
+ok   rel heron 3.1.dev0
+ok   equivalent re-release heron 3.1.dev0/3.1.0.dev0 409
+ok   scan equivalent text ok heron
+ok   deployment keeps scan text
+ok   equiv fixed -> not exposed heron
+ok   exposure persists same opened_day
+ok   introduced equivalent to running -> exposed
+ok   yank equiv 200
+ok   yank names release as released
+ok   already yanked
+ok   already yanked via equiv text
+=== section plan
+ok   S1 plan 201
+ok   S1 four upgrades share one slot
+ok   S1 version 2.0 + ecosystem
+ok   S2 plain: 2 slots 2 upgrades (highest weight d3,d1)
+ok   S2 plain ecosystem field
+ok   S4 slots=1 shared version
+ok   S4b slots=2 oldest closing
+ok   S5 pass over d5(crane), later d6 shares heron slot
+ok   S6 slots=3: heron x3 (1 slot) + plain x2 (2 slots)
+ok   slots 0 -> no upgrades
+ok   wren oldest closing is rc.2
+ok   crane upgrade to 1.0-1
+ok   heron equivalent running version -> upgrade only to newer 1.0.0.1
+ok   upgrade version as released
+=== section yank
+ok   unreleased 409
+ok   same pkg other eco unreleased 409
+ok   invalid version 422
+ok   bad eco 422
+ok   extra field 422
+ok   missing key 422
+ok   ops 403
+ok   scanner 403
+ok   no token 401
+ok   yank 200
+ok   yank body
+ok   replay identical
+ok   key reuse diff body 409
+ok   already_yanked new key
+ok   yanked release still released (409)
+ok   scan may report yanked
+ok   plan skips yanked -> 1.2.0
+ok   yank day 5 ok
+ok   stale yank day -> 409 stale_time
+ok   stale beats unknown_release
+ok   day raised by yank -> plan day 4 stale
+ok   everything yanked -> empty plan
+ok   day0 plan 1.1.0
+ok   plan idempotent info
+=== section freeze
+ok   team own freeze 201
+ok   freeze body
+ok   other team's -> 404
+ok   404 code
+ok   unknown dep ops 404
+ok   from<day 422
+ok   until<from 422
+ok   from==until ok
+ok   from==day ok
+ok   neg day 422
+ok   string from 422
+ok   bool 422
+ok   extra field 422
+ok   missing field 422
+ok   feed 403
+ok   scanner 403
+ok   no token 401
+ok   missing key 422
+ok   403 beats 404
+ok   201
+ok   replay same
+ok   key reuse
+ok   stale_time on freeze day<max
+ok   day 4 d3 not frozen -> upgrade
+ok   frozen day 5: d3 skipped, d4 upgraded with only 1 slot
+ok   day 8 (last frozen) -> none
+ok   day 9 free -> but plan day9 d3 upgrade
+ok   day 10 frozen by second freeze
+ok   freeze from==day==plan day: frozen
+ok   window day 3 frozen (d1 windows 0,3) 
+ok   frozen d4 excluded
+=== section misc
+ok   range with extra key 422
+ok   scan top-level ecosystem 422
+ok   plan upgrade has exactly keys
+ok   export 200
+ok   after reset yank gone: release unknown
+ok   import own export 204
+ok   yank survives import
+ok   yank replay after import identical
+ok   freeze replay after import identical
+ok   plan day 4 frozen after import
+ok   exposure eco survives
+ok   highest day carried (stale)
+ok   yank works again after reset
+ok   import junk 422
+ok   50 concurrent same-key yanks: one distinct response
+ok   and it is 200
+ok   50 concurrent distinct freezes all 201
+ok   max latency < 1s (0.17)
+ok   team token on /yanks 403
+ok   dashboard 200
+info content-type: text/html; charset=utf-8
+FAILS []
